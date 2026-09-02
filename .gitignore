@@ -1,0 +1,42 @@
+# ---- Secrets and local state: never commit ----
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.local/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# ---- Node / dashboard ----
+node_modules/
+dashboard/dist/
+*.tsbuildinfo
+
+# ---- Reports produced by CI or the simulator ----
+reports/
+sbom*.json
+
+# ---- Editors / OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
