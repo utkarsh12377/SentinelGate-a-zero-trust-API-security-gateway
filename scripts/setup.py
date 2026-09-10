@@ -218,7 +218,9 @@ def generate_env(force: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
     parser.add_argument("--rotate-tls", action="store_true", help="issue a new CA and server cert")
     parser.add_argument("--force-env", action="store_true", help="regenerate every secret in .env")
     args = parser.parse_args(argv)
@@ -229,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     ca = TLS_DIR / "ca.crt"
     print("\nOptional: trust the local CA so browsers accept https://localhost:8443")
     if os.name == "nt":
-        print(f"  certutil -user -addstore Root \"{ca}\"     (current user only, no admin needed)")
+        print(f'  certutil -user -addstore Root "{ca}"     (current user only, no admin needed)')
     else:
         print(f"  Import {ca} into your browser or OS trust store.")
     return 0
