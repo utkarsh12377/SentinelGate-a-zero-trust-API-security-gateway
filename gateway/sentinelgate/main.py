@@ -13,6 +13,7 @@ from fastapi import FastAPI
 
 from sentinelgate import __version__
 from sentinelgate.auth.passwords import PasswordService
+from sentinelgate.auth.routes import router as auth_router
 from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
 from sentinelgate.errors import install_error_handlers
@@ -48,4 +49,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     install_error_handlers(app)
     app.include_router(health_router)
+    app.include_router(auth_router)
     return app
