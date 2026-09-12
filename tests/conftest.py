@@ -1,0 +1,127 @@
+"""Shared test fixtures.
+
+Integration tests run against real PostgreSQL and Redis:
+  - locally:  python scripts/local.py test          (native Windows services)
+  - in CI:    service containers, URLs passed via SG_TEST_DATABASE_URL / SG_TEST_REDIS_URL
+
+Safety: the fixtures wipe data between tests, so they refuse to run unless the
+database name ends in "_test" and the Redis database is not 0.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+import pytest_asyncio
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from sentinelgate.config import Settings
+from sentinelgate.main import create_app
+from sentinelgate.models import Base
+
+ROOT = Path(__file__).resolve().parent.parent
+PUBLIC_BASE_URL = "https://localhost:8443"
+
+
+def _dotenv() -> dict[str, str]:
+    path = ROOT / ".env"
+    if not path.exists():
+        return {}
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip()
+    return values
+
+
+def _test_urls() -> tuple[str, str]:
+    env = {**_dotenv(), **os.environ}
+    db_url, redis_url = env.get("SG_TEST_DATABASE_URL"), env.get("SG_TEST_REDIS_URL")
+    if not db_url or not redis_url:
+        pytest.exit(
+            "SG_TEST_DATABASE_URL / SG_TEST_REDIS_URL are not set. "
+            "Run `python scripts/setup.py`, then `python scripts/local.py test`.",
+            returncode=2,
+        )
+    if not urlsplit(db_url).path.endswith("_test"):
+        pytest.exit("refusing to run: test database name must end with '_test'", returncode=2)
+    if urlsplit(redis_url).path in ("", "/", "/0"):
+        pytest.exit("refusing to run: use a non-zero Redis database for tests", returncode=2)
+    return db_url, redis_url
+
+
+@pytest.fixture(scope="session")
+def settings() -> Settings:
+    db_url, redis_url = _test_urls()
+    return Settings(
+        _env_file=None,
+        env="test",
+        database_url=db_url,
+        redis_url=redis_url,
+        public_base_url=PUBLIC_BASE_URL,
+    )
+
+
+def alembic_config(connection: Connection | None = None) -> Config:
+    cfg = Config(str(ROOT / "gateway" / "alembic.ini"))
+    cfg.attributes["connection"] = connection
+    return cfg
+
+
+def _upgrade(connection: Connection) -> None:
+    command.upgrade(alembic_config(connection), "head")
+
+
+@pytest_asyncio.fixture(scope="session")
+async def migrated_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
+    """Fresh schema built by running every migration, once per test session."""
+    engine = create_async_engine(settings.database_url.get_secret_value())
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+            await conn.run_sync(_upgrade)
+    except (OSError, ConnectionError) as exc:
+        pytest.exit(
+            f"PostgreSQL is not reachable ({type(exc).__name__}). "
+            "Start it with `python scripts/local.py start`.",
+            returncode=2,
+        )
+    yield engine
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def app(settings: Settings, migrated_engine: AsyncEngine) -> AsyncIterator[FastAPI]:
+    application = create_app(settings)
+    async with application.router.lifespan_context(application):
+        yield application
+
+
+async def reset_state(app: FastAPI) -> None:
+    tables = ", ".join(t.name for t in reversed(Base.metadata.sorted_tables))
+    async with app.state.db.engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    await app.state.redis.flushdb()
+
+
+@pytest_asyncio.fixture
+async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    await reset_state(app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE_URL) as http:
+        yield http
+
+
+STRONG_PASSWORD = "correct-horse-battery-staple-42"
