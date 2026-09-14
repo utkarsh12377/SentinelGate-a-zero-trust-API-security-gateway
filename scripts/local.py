@@ -14,7 +14,8 @@ Run from the repository root, after `python scripts/setup.py`:
     python scripts/local.py stop         stop PostgreSQL and Redis
     python scripts/local.py status
     python scripts/local.py test [ARGS]  run pytest against the local services
-    python scripts/local.py cli ARGS     run the gateway admin CLI, e.g. cli create-admin --username admin
+    python scripts/local.py cli ARGS     run the gateway admin CLI
+                                         e.g.  cli create-admin --username admin
 
 Docker Compose (docker-compose.yml) remains the reference deployment; CI runs it on Linux.
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -233,11 +235,14 @@ def cmd_init(_: argparse.Namespace) -> None:
             subprocess.run(
                 [
                     str(exe("postgres", "bin", "initdb.exe")),
-                    "-D", str(PG_DATA),
-                    "-U", env["POSTGRES_USER"],
+                    "-D",
+                    str(PG_DATA),
+                    "-U",
+                    env["POSTGRES_USER"],
                     "--auth=scram-sha-256",
                     f"--pwfile={pwfile}",
-                    "-E", "UTF8",
+                    "-E",
+                    "UTF8",
                     "--no-locale",
                 ],
                 check=True,
@@ -253,22 +258,48 @@ def cmd_init(_: argparse.Namespace) -> None:
                 "max_connections = 50\n"
             )
     start_postgres()
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,50}", env["POSTGRES_DB"]):
+        fail("POSTGRES_DB must be a simple lowercase identifier")
     for db in (env["POSTGRES_DB"], env["POSTGRES_DB"] + "_test"):
+        # The name is passed as a psql variable and quoted by psql (:'name'), not
+        # formatted into the SQL text.
         exists = subprocess.run(
             [
                 str(exe("postgres", "bin", "psql.exe")),
-                "-h", "127.0.0.1", "-p", str(PG_PORT), "-U", env["POSTGRES_USER"],
-                "-d", "postgres", "-tAc", f"SELECT 1 FROM pg_database WHERE datname = '{db}'",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(PG_PORT),
+                "-U",
+                env["POSTGRES_USER"],
+                "-d",
+                "postgres",
+                "-tA",
+                "-v",
+                f"name={db}",
+                "-f",
+                "-",
             ],
-            env=pg_env(), check=True, capture_output=True, text=True,
+            input="SELECT 1 FROM pg_database WHERE datname = :'name';\n",
+            env=pg_env(),
+            check=True,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
         if exists != "1":
             subprocess.run(
                 [
                     str(exe("postgres", "bin", "createdb.exe")),
-                    "-h", "127.0.0.1", "-p", str(PG_PORT), "-U", env["POSTGRES_USER"], db,
+                    "-h",
+                    "127.0.0.1",
+                    "-p",
+                    str(PG_PORT),
+                    "-U",
+                    env["POSTGRES_USER"],
+                    db,
                 ],
-                env=pg_env(), check=True,
+                env=pg_env(),
+                check=True,
             )
             print(f"created database {db}")
     print("init complete")
@@ -284,10 +315,20 @@ def start_postgres() -> None:
     # and an inherited console pipe would keep the calling shell waiting forever.
     with (LOGS / "pg_ctl.log").open("ab") as ctl_log:
         result = subprocess.run(
-            [str(exe("postgres", "bin", "pg_ctl.exe")), "-D", str(PG_DATA),
-             "-l", str(LOGS / "postgres.log"), "-w", "start"],
-            check=False, creationflags=NEW_GROUP,
-            stdin=subprocess.DEVNULL, stdout=ctl_log, stderr=subprocess.STDOUT,
+            [
+                str(exe("postgres", "bin", "pg_ctl.exe")),
+                "-D",
+                str(PG_DATA),
+                "-l",
+                str(LOGS / "postgres.log"),
+                "-w",
+                "start",
+            ],
+            check=False,
+            creationflags=NEW_GROUP,
+            stdin=subprocess.DEVNULL,
+            stdout=ctl_log,
+            stderr=subprocess.STDOUT,
         )
     if result.returncode != 0:
         fail(f"pg_ctl start failed; see {LOGS / 'pg_ctl.log'} and {LOGS / 'postgres.log'}")
@@ -300,7 +341,9 @@ def stop_postgres() -> None:
         return
     subprocess.run(
         [str(exe("postgres", "bin", "pg_ctl.exe")), "-D", str(PG_DATA), "-m", "fast", "-w", "stop"],
-        check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     print("PostgreSQL stopped")
@@ -340,10 +383,13 @@ def start_redis() -> None:
         encoding="utf-8",
     )
     log = (LOGS / "redis.log").open("ab")
-    proc = subprocess.Popen(  # noqa: S603
+    proc = subprocess.Popen(
         [str(exe("redis", "redis-server.exe")), conf.name],
-        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        cwd=REDIS_DATA, creationflags=DETACHED,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        cwd=REDIS_DATA,
+        creationflags=DETACHED,
     )
     (RUN / "redis.pid").write_text(str(proc.pid))
     wait_for_port(REDIS_PORT, "Redis")
@@ -356,7 +402,9 @@ def stop_redis() -> None:
     env = {**os.environ, "REDISCLI_AUTH": load_env()["REDIS_PASSWORD"]}
     subprocess.run(
         [str(exe("redis", "redis-cli.exe")), "-p", str(REDIS_PORT), "shutdown", "nosave"],
-        env=env, check=False, capture_output=True,
+        env=env,
+        check=False,
+        capture_output=True,
     )
     (RUN / "redis.pid").unlink(missing_ok=True)
     print("Redis stopped")
@@ -369,12 +417,27 @@ def python_cmd(*args: str) -> list[str]:
     return [sys.executable, *args]
 
 
+def kill_app_processes() -> None:
+    """Stop app processes left behind if `up` was killed abruptly (e.g. terminal closed)."""
+    for pid_file in RUN.glob("*.app.pid"):
+        pid = pid_file.read_text().strip()
+        if pid.isdigit():
+            subprocess.run(
+                ["taskkill", "/PID", pid, "/T", "/F"] if IS_WINDOWS else ["kill", pid],
+                check=False,
+                capture_output=True,
+            )
+            print(f"stopped {pid_file.name.removesuffix('.app.pid')} (pid {pid})")
+        pid_file.unlink(missing_ok=True)
+
+
 def cmd_start(_: argparse.Namespace) -> None:
     start_postgres()
     start_redis()
 
 
 def cmd_stop(_: argparse.Namespace) -> None:
+    kill_app_processes()
     stop_redis()
     stop_postgres()
 
@@ -389,7 +452,9 @@ def cmd_migrate(_: argparse.Namespace) -> None:
     cmd_start(_)
     subprocess.run(
         python_cmd("-m", "alembic", "-c", str(ROOT / "gateway" / "alembic.ini"), "upgrade", "head"),
-        env=child_env(), cwd=ROOT, check=True,
+        env=child_env(),
+        cwd=ROOT,
+        check=True,
     )
 
 
@@ -410,30 +475,45 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 
 def _pump(name: str, proc: subprocess.Popen[bytes]) -> None:
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        return
     for raw in iter(proc.stdout.readline, b""):
         sys.stdout.write(f"[{name}] {raw.decode('utf-8', 'replace')}")
         sys.stdout.flush()
 
 
 def cmd_up(args: argparse.Namespace) -> None:
+    if port_open(GATEWAY_PORT):
+        fail(f"port {GATEWAY_PORT} is busy. Run `python scripts/local.py stop` first.")
     cmd_migrate(args)
     processes = {
         "gateway": python_cmd(
-            "-m", "uvicorn", "sentinelgate.main:create_app", "--factory",
-            "--host", "127.0.0.1", "--port", str(GATEWAY_PORT),
+            "-m",
+            "uvicorn",
+            "sentinelgate.main:create_app",
+            "--factory",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(GATEWAY_PORT),
             # The gateway resolves client IPs itself and only trusts Nginx.
-            "--no-proxy-headers", "--no-server-header",
+            "--no-proxy-headers",
+            "--no-server-header",
         ),
     }
     running: dict[str, subprocess.Popen[bytes]] = {}
     try:
         for name, command in processes.items():
-            proc = subprocess.Popen(  # noqa: S603
-                command, env=child_env(), cwd=ROOT, creationflags=NEW_GROUP,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(
+                command,
+                env=child_env(),
+                cwd=ROOT,
+                creationflags=NEW_GROUP,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
             running[name] = proc
+            (RUN / f"{name}.app.pid").write_text(str(proc.pid))
             threading.Thread(target=_pump, args=(name, proc), daemon=True).start()
         print("SentinelGate is starting. Press Ctrl+C to stop the app processes.")
         while all(p.poll() is None for p in running.values()):
@@ -451,23 +531,36 @@ def cmd_up(args: argparse.Namespace) -> None:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        for name in running:
+            (RUN / f"{name}.app.pid").unlink(missing_ok=True)
         print("app processes stopped (PostgreSQL/Redis keep running; use `stop`).")
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     handlers = {
-        "install": cmd_install, "init": cmd_init, "start": cmd_start, "stop": cmd_stop,
-        "status": cmd_status, "migrate": cmd_migrate, "up": cmd_up,
+        "install": cmd_install,
+        "init": cmd_init,
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "migrate": cmd_migrate,
+        "up": cmd_up,
     }
     for name in handlers:
         sub.add_parser(name)
-    for name in ("test", "cli"):
-        p = sub.add_parser(name)
-        p.add_argument("rest", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    {**handlers, "test": cmd_test, "cli": cmd_cli}[args.command](args)
+    passthrough = {"test": cmd_test, "cli": cmd_cli}
+    for name in passthrough:
+        sub.add_parser(name, help="remaining arguments are passed through unchanged")
+    # Pass-through commands forward every remaining argument (e.g. pytest's -q, -k ...).
+    args, rest = parser.parse_known_args(argv)
+    args.rest = rest
+    if rest and args.command not in passthrough:
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    {**handlers, **passthrough}[args.command](args)
 
 
 if __name__ == "__main__":
