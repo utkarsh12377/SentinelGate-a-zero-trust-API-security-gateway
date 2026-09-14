@@ -1,0 +1,91 @@
+# SentinelGate reference deployment (Linux, macOS, CI).
+# On a Windows laptop without Docker, use scripts/local.py instead.
+#
+#   python scripts/setup.py          # generates .env secrets and TLS certificates
+#   docker compose up --build
+#
+# Only loopback (127.0.0.1) ports are published. PostgreSQL and Redis sit on an
+# internal network with no route to the host or the internet.
+
+name: sentinelgate
+
+x-gateway-env: &gateway-env
+  SG_ENV: ${SG_ENV:-dev}
+  SG_PUBLIC_BASE_URL: ${SG_PUBLIC_BASE_URL:-https://localhost:8443}
+  SG_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sentinelgate}:${POSTGRES_PASSWORD:?run python scripts/setup.py}@postgres:5432/${POSTGRES_DB:-sentinelgate}
+  SG_REDIS_URL: redis://:${REDIS_PASSWORD:?run python scripts/setup.py}@redis:6379/0
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelgate}
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelgate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run python scripts/setup.py}
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    # noeviction: never silently drop rate-limit or replay keys; fail closed instead.
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?run python scripts/setup.py}
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # One-shot job: apply database migrations before the gateway starts.
+  migrate:
+    build: ./gateway
+    command: ["alembic", "upgrade", "head"]
+    environment: *gateway-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [data]
+    restart: "no"
+
+  gateway:
+    build: ./gateway
+    environment: *gateway-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [data, edge]
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+networks:
+  data:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata:
