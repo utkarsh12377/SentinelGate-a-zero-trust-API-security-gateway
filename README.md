@@ -18,9 +18,7 @@ attacks on a live dashboard.
 - Admin accounts created only through a CLI command
 - Fail-closed behaviour: if PostgreSQL or Redis is down, requests get a generic `503`
 
-## Quick start
-
-### Option A: Windows without Docker (native mode)
+## Quick start (Windows)
 
 Requires Python 3.12+ and about 450 MB of disk space for portable PostgreSQL, Redis and Nginx.
 Nothing is installed system-wide and no admin rights are needed.
@@ -44,13 +42,8 @@ python scripts/local.py cli create-admin --username admin
 
 Stop the background database services with `python scripts/local.py stop`.
 
-### Option B: Docker Compose (Linux / macOS / CI)
-
-```bash
-python scripts/setup.py
-docker compose up --build
-docker compose exec gateway python -m sentinelgate.cli create-admin --username admin
-```
+On Linux or macOS, install PostgreSQL and Redis with your package manager and set
+`SG_DATABASE_URL` / `SG_REDIS_URL` in `.env` to point at them.
 
 ## Running the tests
 

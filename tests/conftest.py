@@ -2,7 +2,8 @@
 
 Integration tests run against real PostgreSQL and Redis:
   - locally:  python scripts/local.py test          (native Windows services)
-  - in CI:    service containers, URLs passed via SG_TEST_DATABASE_URL / SG_TEST_REDIS_URL
+  - in CI:    PostgreSQL/Redis installed on the runner, URLs passed via
+              SG_TEST_DATABASE_URL / SG_TEST_REDIS_URL
 
 Safety: the fixtures wipe data between tests, so they refuse to run unless the
 database name ends in "_test" and the Redis database is not 0.
@@ -92,7 +93,7 @@ async def migrated_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
             await conn.execute(text("DROP SCHEMA public CASCADE"))
             await conn.execute(text("CREATE SCHEMA public"))
             await conn.run_sync(_upgrade)
-    except (OSError, ConnectionError) as exc:
+    except OSError as exc:  # includes ConnectionRefusedError and socket timeouts
         pytest.exit(
             f"PostgreSQL is not reachable ({type(exc).__name__}). "
             "Start it with `python scripts/local.py start`.",

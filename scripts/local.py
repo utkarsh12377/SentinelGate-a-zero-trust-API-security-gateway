@@ -1,4 +1,4 @@
-"""Native Windows runner: run SentinelGate without Docker.
+"""Windows runner: start, stop and test the whole SentinelGate stack.
 
 Downloads pinned, checksum-verified portable builds of PostgreSQL, Redis and Nginx
 into .local/ (gitignored), and starts the whole stack as local processes bound to
@@ -17,7 +17,8 @@ Run from the repository root, after `python scripts/setup.py`:
     python scripts/local.py cli ARGS     run the gateway admin CLI
                                          e.g.  cli create-admin --username admin
 
-Docker Compose (docker-compose.yml) remains the reference deployment; CI runs it on Linux.
+On Linux/macOS, install PostgreSQL and Redis with your package manager instead and
+point SG_DATABASE_URL / SG_REDIS_URL at them (this is what CI does).
 """
 
 from __future__ import annotations
@@ -204,7 +205,10 @@ def extract(binary: Binary) -> None:
 
 def cmd_install(_: argparse.Namespace) -> None:
     if not IS_WINDOWS:
-        fail("native mode targets Windows; on Linux/macOS use: docker compose up --build")
+        fail(
+            "the portable binaries are Windows builds; on Linux/macOS install PostgreSQL "
+            "and Redis with your package manager and set SG_DATABASE_URL / SG_REDIS_URL"
+        )
     for binary in BINARIES:
         download(binary)
         print(f"verified {binary.archive.name} (sha256 {binary.sha256[:16]}...)")

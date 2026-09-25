@@ -37,11 +37,10 @@ ROOT = Path(__file__).resolve().parent.parent
 TLS_DIR = ROOT / "secrets" / "tls"
 ENV_FILE = ROOT / ".env"
 
-# Names the server certificate is valid for: browser/simulator on the host and the
-# Docker Compose service name used inside the container network.
-SERVER_DNS_NAMES = ("localhost", "nginx")
+# Names the server certificate is valid for (browser, dashboard and simulator on this machine).
+SERVER_DNS_NAMES = ("localhost",)
 SERVER_IPS = ("127.0.0.1", "::1")
-PERMITTED_DNS = ("localhost", "nginx")
+PERMITTED_DNS = ("localhost",)
 PERMITTED_NETS = ("127.0.0.0/8", "::1/128")
 
 LOCAL_PG_PORT = 5433
