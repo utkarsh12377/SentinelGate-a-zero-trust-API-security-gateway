@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
+from sentinelgate.tokens.keys import KeyUnavailable
+
 log = logging.getLogger("sentinelgate.errors")
 
 UNAVAILABLE = {"detail": "Security backend unavailable"}
@@ -43,6 +45,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RedisError)
     async def redis_unavailable(request: Request, exc: RedisError) -> JSONResponse:
         return _unavailable(request, exc, "redis")
+
+    @app.exception_handler(KeyUnavailable)
+    async def keys_unavailable(request: Request, exc: KeyUnavailable) -> JSONResponse:
+        return _unavailable(request, exc, "signing keys")
 
     @app.exception_handler(OperationalError)
     @app.exception_handler(InterfaceError)

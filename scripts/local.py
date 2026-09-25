@@ -460,6 +460,13 @@ def cmd_migrate(_: argparse.Namespace) -> None:
         cwd=ROOT,
         check=True,
     )
+    # The gateway refuses to issue tokens without an active signing key (fail closed).
+    subprocess.run(
+        python_cmd("-m", "sentinelgate.cli", "ensure-signing-key"),
+        env=child_env(),
+        cwd=ROOT,
+        check=True,
+    )
 
 
 def cmd_cli(args: argparse.Namespace) -> None:
