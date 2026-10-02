@@ -21,6 +21,7 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -29,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sentinelgate.config import Settings
 from sentinelgate.main import create_app
 from sentinelgate.models import Base
+from sentinelgate.tokens.keys import ensure_active_key
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_BASE_URL = "https://localhost:8443"
@@ -62,6 +64,9 @@ def _test_urls() -> tuple[str, str]:
     return db_url, redis_url
 
 
+TEST_KEK = Fernet.generate_key().decode()
+
+
 @pytest.fixture(scope="session")
 def settings() -> Settings:
     db_url, redis_url = _test_urls()
@@ -71,6 +76,7 @@ def settings() -> Settings:
         database_url=db_url,
         redis_url=redis_url,
         public_base_url=PUBLIC_BASE_URL,
+        key_encryption_key=TEST_KEK,
     )
 
 
@@ -103,25 +109,45 @@ async def migrated_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
     await engine.dispose()
 
 
+async def ensure_signing_key(app: FastAPI) -> None:
+    settings: Settings = app.state.settings
+    async with app.state.db.sessionmaker() as session:
+        await ensure_active_key(session, settings.fernet(), settings.key_overlap_seconds)
+    await app.state.keyring.refresh(force=True)
+
+
 @pytest_asyncio.fixture(scope="session")
 async def app(settings: Settings, migrated_engine: AsyncEngine) -> AsyncIterator[FastAPI]:
     application = create_app(settings)
     async with application.router.lifespan_context(application):
+        await ensure_signing_key(application)
         yield application
 
 
+# Signing keys survive between tests (they are infrastructure, not test data).
+_PRESERVED_TABLES = {"signing_keys"}
+
+
 async def reset_state(app: FastAPI) -> None:
-    tables = ", ".join(t.name for t in reversed(Base.metadata.sorted_tables))
+    tables = ", ".join(
+        t.name for t in reversed(Base.metadata.sorted_tables) if t.name not in _PRESERVED_TABLES
+    )
     async with app.state.db.engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
     await app.state.redis.flushdb()
+    await ensure_signing_key(app)
+
+
+def new_client(app: FastAPI, **kwargs: object) -> httpx.AsyncClient:
+    """A separate client (own cookie jar), e.g. to play a second user or an attacker."""
+    transport = httpx.ASGITransport(app=app, **kwargs)  # type: ignore[arg-type]
+    return httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE_URL)
 
 
 @pytest_asyncio.fixture
 async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     await reset_state(app)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE_URL) as http:
+    async with new_client(app) as http:
         yield http
 
 

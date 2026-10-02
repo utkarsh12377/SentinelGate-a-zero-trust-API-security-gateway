@@ -6,36 +6,50 @@ Run with:  uvicorn sentinelgate.main:create_app --factory --no-proxy-headers
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from sentinelgate import __version__
+from sentinelgate.admin.routes import router as admin_router
+from sentinelgate.auth.mfa import MfaChallenges
 from sentinelgate.auth.passwords import PasswordService
 from sentinelgate.auth.routes import router as auth_router
 from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
 from sentinelgate.errors import install_error_handlers
+from sentinelgate.events.sink import EventSink
 from sentinelgate.health import router as health_router
 from sentinelgate.redis_client import create_redis
+from sentinelgate.tokens.access import AccessTokenService
+from sentinelgate.tokens.keys import KeyRing
+from sentinelgate.tokens.routes import router as keys_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         db = Database(settings.database_url.get_secret_value())
         redis = create_redis(settings.redis_url.get_secret_value())
+        keyring = KeyRing(db.sessionmaker, settings.fernet(), settings.key_refresh_interval)
+        events = EventSink()
         app.state.settings = settings
         app.state.db = db
         app.state.redis = redis
+        app.state.keyring = keyring
+        app.state.tokens = AccessTokenService(settings, keyring, redis)
+        app.state.mfa = MfaChallenges(redis, settings.mfa_challenge_ttl, settings.mfa_max_attempts)
+        app.state.events = events
         app.state.passwords = PasswordService(settings.max_concurrent_hashes)
         await app.state.passwords.warm_up()
+        await events.start()
         try:
             yield
         finally:
+            await events.stop()
             await redis.aclose()
             await db.dispose()
 
@@ -49,5 +63,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     install_error_handlers(app)
     app.include_router(health_router)
+    app.include_router(keys_router)
     app.include_router(auth_router)
+    app.include_router(admin_router)
     return app
