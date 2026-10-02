@@ -10,7 +10,7 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -47,6 +47,13 @@ class LoginRequest(BaseModel):
     password: Password
 
 
+class MfaRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mfa_token: Annotated[str, Field(min_length=16, max_length=128)]
+    code: Annotated[str, Field(min_length=6, max_length=32)]
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -56,5 +63,30 @@ class UserOut(BaseModel):
     created_at: datetime
 
 
-class LoginResponse(BaseModel):
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+    expires_in: int
     user: UserOut
+
+
+class MfaChallengeResponse(BaseModel):
+    mfa_required: Literal[True] = True
+    mfa_token: str
+    expires_in: int
+
+
+class MeOut(BaseModel):
+    user_id: uuid.UUID
+    role: str
+    session_id: uuid.UUID
+    amr: list[str]
+
+
+class SessionOut(BaseModel):
+    id: uuid.UUID
+    created_at: datetime
+    last_used_at: datetime
+    ip: str | None
+    user_agent: str | None
+    current: bool
