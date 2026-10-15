@@ -1,24 +1,37 @@
 """Admin command-line tool.
 
     python -m sentinelgate.cli create-admin --username admin
+    python -m sentinelgate.cli reset-mfa --username admin
+    python -m sentinelgate.cli ensure-signing-key
+    python -m sentinelgate.cli rotate-keys
 
 Public registration can only create normal users. This CLI, which needs direct
-access to the database credentials, is the only way to create an admin.
+access to the database credentials, is the only way to create an admin. Every
+admin is enrolled in TOTP two-factor authentication at creation time.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import sys
+from collections.abc import Awaitable, Callable
 
+import qrcode
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinelgate.auth.mfa import enroll
 from sentinelgate.auth.passwords import PasswordService
 from sentinelgate.auth.schemas import normalize_username
 from sentinelgate.auth.service import UsernameTaken, WeakPassword, register_user
-from sentinelgate.config import get_settings
+from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
-from sentinelgate.models import Role
+from sentinelgate.models import Role, User
+from sentinelgate.tokens.keys import ensure_active_key, retire_expired_keys, rotate_signing_key
+from sentinelgate.tokens.refresh import revoke_user_sessions
 
 
 def _read_password(from_stdin: bool) -> str:
@@ -30,26 +43,100 @@ def _read_password(from_stdin: bool) -> str:
     return first
 
 
-async def _create_admin(username: str, password: str) -> int:
+def _print_mfa(username: str, secret: str, uri: str, codes: list[str]) -> None:
+    print(f"\nTwo-factor authentication for '{username}'")
+    print("Scan this QR code with an authenticator app (Google Authenticator, Aegis, ...):\n")
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(uri)
+    try:
+        qr.print_ascii(invert=True)
+    except UnicodeEncodeError:
+        print("(this terminal cannot draw the QR code; use the secret below)")
+    print(f"\nOr enter this secret manually: {secret}")
+    print(
+        "\nRecovery codes (each works once; store them somewhere safe, they are not shown again):"
+    )
+    for code in codes:
+        print(f"  {code}")
+
+
+async def _with_db(action: Callable[[AsyncSession, Settings], Awaitable[int]]) -> int:
     settings = get_settings()
     db = Database(settings.database_url.get_secret_value())
-    passwords = PasswordService(settings.max_concurrent_hashes)
     try:
         async with db.sessionmaker() as session:
-            user = await register_user(session, passwords, username, password, role=Role.ADMIN)
-    except WeakPassword as exc:
-        print("error: password rejected:", *(f"  - {p}" for p in exc.problems), sep="\n")
-        return 2
-    except UsernameTaken:
-        print(f"error: user '{username}' already exists")
-        return 2
+            return await action(session, settings)
     finally:
         await db.dispose()
-    print(f"created admin '{user.username}' (id {user.id})")
-    return 0
+
+
+async def _create_admin(username: str, password: str) -> int:
+    async def action(session: AsyncSession, settings: Settings) -> int:
+        passwords = PasswordService(settings.max_concurrent_hashes)
+        try:
+            user = await register_user(session, passwords, username, password, role=Role.ADMIN)
+        except WeakPassword as exc:
+            print("error: password rejected:", *(f"  - {p}" for p in exc.problems), sep="\n")
+            return 2
+        except UsernameTaken:
+            print(f"error: user '{username}' already exists")
+            return 2
+        secret, uri, codes = await enroll(session, settings.fernet(), user)
+        print(f"created admin '{user.username}' (id {user.id})")
+        _print_mfa(user.username, secret, uri, codes)
+        return 0
+
+    return await _with_db(action)
+
+
+async def _reset_mfa(username: str) -> int:
+    async def action(session: AsyncSession, settings: Settings) -> int:
+        user = await session.scalar(select(User).where(User.username == username))
+        if user is None:
+            print(f"error: no user '{username}'")
+            return 2
+        secret, uri, codes = await enroll(session, settings.fernet(), user)
+        revoked = await revoke_user_sessions(session, user.id, "mfa_reset")
+        print(f"MFA reset for '{username}'; {len(revoked)} session(s) logged out")
+        _print_mfa(username, secret, uri, codes)
+        return 0
+
+    return await _with_db(action)
+
+
+async def _ensure_key() -> int:
+    async def action(session: AsyncSession, settings: Settings) -> int:
+        kid = await ensure_active_key(session, settings.fernet(), settings.key_overlap_seconds)
+        print(f"created signing key {kid}" if kid else "active signing key present")
+        return 0
+
+    return await _with_db(action)
+
+
+async def _rotate_keys() -> int:
+    async def action(session: AsyncSession, settings: Settings) -> int:
+        retired = await retire_expired_keys(session)
+        kid = await rotate_signing_key(session, settings.fernet(), settings.key_overlap_seconds)
+        print(f"new active signing key {kid}; previous key published for another "
+              f"{settings.key_overlap_seconds}s; {retired} expired key(s) retired")  # fmt: skip
+        return 0
+
+    return await _with_db(action)
+
+
+def _username(raw: str) -> str | None:
+    try:
+        return normalize_username(raw)
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
+    # QR codes use block characters; make sure the console can print them.
+    if hasattr(sys.stdout, "reconfigure"):
+        with contextlib.suppress(ValueError, OSError):
+            sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(
         prog="python -m sentinelgate.cli",
         description=__doc__,
@@ -57,22 +144,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    create = sub.add_parser("create-admin", help="create an admin account")
+    create = sub.add_parser("create-admin", help="create an admin account (with TOTP MFA)")
     create.add_argument("--username", required=True)
     create.add_argument(
         "--password-stdin",
         action="store_true",
         help="read the password from standard input instead of prompting",
     )
+    reset = sub.add_parser("reset-mfa", help="re-enrol MFA and log the user out everywhere")
+    reset.add_argument("--username", required=True)
+    sub.add_parser("ensure-signing-key", help="create the first JWT signing key if missing")
+    sub.add_parser("rotate-keys", help="rotate the JWT signing key (old key kept for overlap)")
 
     args = parser.parse_args(argv)
     if args.command == "create-admin":
-        try:
-            username = normalize_username(args.username)
-        except ValueError as exc:
-            print(f"error: {exc}")
+        username = _username(args.username)
+        if username is None:
             return 2
         return asyncio.run(_create_admin(username, _read_password(args.password_stdin)))
+    if args.command == "reset-mfa":
+        username = _username(args.username)
+        return 2 if username is None else asyncio.run(_reset_mfa(username))
+    if args.command == "ensure-signing-key":
+        return asyncio.run(_ensure_key())
+    if args.command == "rotate-keys":
+        return asyncio.run(_rotate_keys())
     return 1  # pragma: no cover - argparse enforces a known command
 
 
