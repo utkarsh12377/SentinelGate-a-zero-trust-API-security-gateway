@@ -86,8 +86,9 @@ async def test_concurrent_rotation_allows_exactly_one_winner(
     assert token is not None
 
     async def attempt() -> int:
+        # Same client key each time: a legitimate client racing itself (e.g. two tabs).
         async with new_client(app) as c:
-            return (await Account(c).refresh(token)).status_code
+            return (await Account(c, key=account.key).refresh(token)).status_code
 
     results = await asyncio.gather(*(attempt() for _ in range(5)))
     assert results.count(200) <= 1

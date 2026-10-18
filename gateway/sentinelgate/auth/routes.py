@@ -1,4 +1,9 @@
-"""Auth endpoints: register, login (+ MFA step), refresh, logout and sessions."""
+"""Auth endpoints: register, login (+ MFA step), refresh, logout and sessions.
+
+Every token-issuing endpoint requires a DPoP proof. The proof's key is bound into
+the session and every access token (cnf.jkt), and later refreshes must prove
+possession of the same key.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,8 @@ from fastapi import APIRouter, Cookie, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from sentinelgate.auth import service
-from sentinelgate.auth.guard import CurrentUser
+from sentinelgate.auth.backoff import LoginBackoff
+from sentinelgate.auth.guard import CurrentUser, require_proof
 from sentinelgate.auth.mfa import MfaChallenges, verify_second_factor
 from sentinelgate.auth.schemas import (
     LoginRequest,
@@ -38,7 +44,7 @@ from sentinelgate.tokens.refresh import (
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-TOKEN_TYPE = "Bearer"  # noqa: S105 - OAuth token_type value, not a secret
+TOKEN_TYPE = "DPoP"  # noqa: S105 - OAuth token_type value, not a secret
 INVALID_CREDENTIALS = {"code": "invalid_credentials", "message": "Invalid username or password"}
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
@@ -68,7 +74,7 @@ async def _issue_tokens(
     user: User,
     *,
     amr: tuple[str, ...],
-    jkt: str | None,
+    jkt: str,
 ) -> TokenResponse:
     settings: Settings = request.app.state.settings
     tokens: AccessTokenService = request.app.state.tokens
@@ -121,27 +127,57 @@ async def login(
     passwords: PasswordsDep,
     settings: SettingsDep,
 ) -> TokenResponse | MfaChallengeResponse:
+    # Cheap checks first: a bad proof or an active backoff costs no password hashing.
+    proof = await require_proof(request, access_token=None)
+    backoff: LoginBackoff = request.app.state.backoff
+    ip = client_ip(request) or "unknown"
+    wait = await backoff.wait_seconds(ip, body.username)
+    if wait:
+        record(request, "login_throttled", "medium", username=body.username[:64])
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "login_throttled", "message": "Too many failed attempts"},
+            headers={"Retry-After": str(wait)},
+        )
+
     user = await service.authenticate(db, passwords, body.username, body.password)
     if user is None:
+        outcome = await backoff.record_failure(ip, body.username)
         record(request, "login_failed", "low", username=body.username[:64])
+        if outcome.newly_suspicious:
+            record(
+                request, "brute_force_suspected", "high", "detected",
+                username=body.username[:64], lock_seconds=outcome.lock_seconds,
+            )  # fmt: skip
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=INVALID_CREDENTIALS)
+    await backoff.record_success(ip, body.username)
+
     if user.totp_enabled:
         challenges: MfaChallenges = request.app.state.mfa
-        token = await challenges.create(user.id, jkt=None)
+        token = await challenges.create(user.id, jkt=proof.jkt)
         response.headers.update(NO_STORE)
         return MfaChallengeResponse(mfa_token=token, expires_in=settings.mfa_challenge_ttl)
-    return await _issue_tokens(request, response, db, user, amr=("pwd",), jkt=None)
+    return await _issue_tokens(request, response, db, user, amr=("pwd",), jkt=proof.jkt)
 
 
 @router.post("/login/mfa")
 async def login_mfa(
     body: MfaRequest, request: Request, response: Response, db: SessionDep, settings: SettingsDep
 ) -> TokenResponse:
+    proof = await require_proof(request, access_token=None)
     challenges: MfaChallenges = request.app.state.mfa
     challenge = await challenges.attempt(body.mfa_token)
     user = await db.get(User, challenge.user_id) if challenge else None
     if challenge is None or user is None or not user.is_active:
         record(request, "mfa_failed", "medium", reason="invalid_or_expired_challenge")
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "invalid_mfa", "message": "Invalid or expired MFA challenge"},
+        )
+    if challenge.jkt != proof.jkt:
+        # The challenge was issued to a different client key: likely stolen.
+        await challenges.consume(body.mfa_token)
+        record(request, "mfa_challenge_hijack", "high", user_id=str(user.id))
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             detail={"code": "invalid_mfa", "message": "Invalid or expired MFA challenge"},
@@ -157,7 +193,7 @@ async def login_mfa(
     if factor == "recovery":
         record(request, "mfa_recovery_code_used", "medium", "detected", user_id=str(user.id))
     return await _issue_tokens(
-        request, response, db, user, amr=("pwd", "otp", "mfa"), jkt=challenge.jkt
+        request, response, db, user, amr=("pwd", "otp", "mfa"), jkt=proof.jkt
     )
 
 
@@ -175,8 +211,9 @@ async def refresh(
             status.HTTP_401_UNAUTHORIZED,
             detail={"code": "missing_refresh_token", "message": "Authentication required"},
         )
+    proof = await require_proof(request, access_token=None)
     try:
-        session, user, new_token = await rotate(db, settings, refresh_token, jkt=None)
+        session, user, new_token = await rotate(db, settings, refresh_token, jkt=proof.jkt)
     except RefreshRejected as exc:
         if exc.reason in ("reused", "key_mismatch") and exc.session_id is not None:
             await tokens.revoke_sessions([exc.session_id])

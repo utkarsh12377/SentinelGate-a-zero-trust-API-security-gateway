@@ -31,6 +31,7 @@ def cli_environment(settings: Settings) -> dict[str, str]:
         "SG_DATABASE_URL": settings.database_url.get_secret_value(),
         "SG_REDIS_URL": settings.redis_url.get_secret_value(),
         "SG_KEY_ENCRYPTION_KEY": settings.key_encryption_key.get_secret_value(),
+        "SG_EDGE_SECRET": settings.edge_secret.get_secret_value(),
     }
 
 

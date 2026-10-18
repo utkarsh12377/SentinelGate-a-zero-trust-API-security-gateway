@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 
 from sentinelgate.models import User
 from tests.conftest import STRONG_PASSWORD
+from tests.helpers import Account
 
 pytestmark = pytest.mark.integration
 
@@ -71,9 +72,18 @@ async def test_weak_password_lists_problems(client: httpx.AsyncClient, app: Fast
 
 async def test_login_success(client: httpx.AsyncClient) -> None:
     await register(client)
-    resp = await client.post("/auth/login", json={"username": "Alice", "password": STRONG_PASSWORD})
+    resp = await Account(client, "Alice").login()
     assert resp.status_code == 200
     assert resp.json()["user"]["username"] == "alice"
+    assert resp.json()["token_type"] == "DPoP"
+
+
+async def test_login_requires_a_dpop_proof(client: httpx.AsyncClient) -> None:
+    await register(client)
+    resp = await client.post("/auth/login", json={"username": "alice", "password": STRONG_PASSWORD})
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "missing_proof"
+    assert 'error="invalid_dpop_proof"' in resp.headers["www-authenticate"]
 
 
 @pytest.mark.parametrize(
@@ -88,7 +98,7 @@ async def test_login_failures_are_indistinguishable(
     client: httpx.AsyncClient, username: str, password: str
 ) -> None:
     await register(client)
-    resp = await client.post("/auth/login", json={"username": username, "password": password})
+    resp = await Account(client, username, password).login()
     assert resp.status_code == 401
     assert resp.json() == {
         "detail": {"code": "invalid_credentials", "message": "Invalid username or password"}
@@ -100,7 +110,7 @@ async def test_disabled_account_cannot_log_in(client: httpx.AsyncClient, app: Fa
     async with app.state.db.sessionmaker() as session:
         await session.execute(update(User).where(User.username == "alice").values(is_active=False))
         await session.commit()
-    resp = await client.post("/auth/login", json={"username": "alice", "password": STRONG_PASSWORD})
+    resp = await Account(client).login()
     assert resp.status_code == 401
 
 
@@ -111,7 +121,7 @@ async def test_login_upgrades_weak_hash(client: httpx.AsyncClient, app: FastAPI)
         stmt = update(User).where(User.username == "alice").values(password_hash=weak)
         await session.execute(stmt)
         await session.commit()
-    resp = await client.post("/auth/login", json={"username": "alice", "password": STRONG_PASSWORD})
+    resp = await Account(client).login()
     assert resp.status_code == 200
     stored = await fetch_user(app, "alice")
     assert stored is not None and stored.password_hash != weak

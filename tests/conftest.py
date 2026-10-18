@@ -65,6 +65,7 @@ def _test_urls() -> tuple[str, str]:
 
 
 TEST_KEK = Fernet.generate_key().decode()
+TEST_EDGE_SECRET = "test-edge-secret-" + Fernet.generate_key().decode()[:16]
 
 
 @pytest.fixture(scope="session")
@@ -77,6 +78,7 @@ def settings() -> Settings:
         redis_url=redis_url,
         public_base_url=PUBLIC_BASE_URL,
         key_encryption_key=TEST_KEK,
+        edge_secret=TEST_EDGE_SECRET,
     )
 
 

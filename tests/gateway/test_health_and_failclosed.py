@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from sentinelgate.db import Database
 from sentinelgate.redis_client import create_redis
 from tests.conftest import STRONG_PASSWORD
+from tests.helpers import Account
 
 pytestmark = pytest.mark.integration
 
@@ -47,9 +48,7 @@ async def test_database_outage_fails_closed_with_generic_error(
     real = app.state.db
     app.state.db = Database(DEAD_DB)
     try:
-        resp = await client.post(
-            "/auth/login", json={"username": "alice", "password": STRONG_PASSWORD}
-        )
+        resp = await Account(client, "alice", STRONG_PASSWORD).login()
         ready = await client.get("/readyz")
     finally:
         await app.state.db.dispose()
