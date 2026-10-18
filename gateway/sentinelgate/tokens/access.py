@@ -10,8 +10,6 @@ Verification never trusts the token to say how it should be verified:
 
 from __future__ import annotations
 
-import base64
-import json
 import re
 import secrets
 import time
@@ -24,6 +22,7 @@ from redis.asyncio import Redis
 
 from sentinelgate.config import Settings
 from sentinelgate.models import Role
+from sentinelgate.tokens.jose import MalformedJose, unverified_header
 from sentinelgate.tokens.keys import ALGORITHM, KeyRing, KeyUnavailable
 
 TOKEN_TYPE = "at+jwt"  # noqa: S105 - JWT "typ" header value, not a secret
@@ -62,17 +61,10 @@ class AccessClaims:
 def _parse_header(token: str) -> dict[str, Any]:
     """Decode the JOSE header ourselves (no validation yet), so every attack is
     classified consistently before the library rejects it."""
-    segments = token.split(".")
-    if len(segments) != 3:
-        raise TokenRejected("malformed")
     try:
-        raw = base64.urlsafe_b64decode(segments[0] + "=" * (-len(segments[0]) % 4))
-        header = json.loads(raw)
-    except ValueError:  # bad base64, bad UTF-8 and bad JSON are all ValueErrors
+        return unverified_header(token)
+    except MalformedJose:
         raise TokenRejected("malformed") from None
-    if not isinstance(header, dict):
-        raise TokenRejected("malformed")
-    return header
 
 
 def _revoked_jti_key(jti: str) -> str:

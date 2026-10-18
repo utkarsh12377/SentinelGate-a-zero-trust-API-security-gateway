@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import time
@@ -29,6 +28,9 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from sentinelgate.models import SigningKey
+from sentinelgate.tokens.jose import b64url
+
+__all__ = ["ALGORITHM", "KeyRing", "KeyUnavailable", "b64url", "jwk_thumbprint", "public_jwk"]
 
 ALGORITHM = "ES256"
 _FORCED_RELOAD_COOLDOWN = 5.0  # seconds between reloads triggered by unknown kids
@@ -36,10 +38,6 @@ _FORCED_RELOAD_COOLDOWN = 5.0  # seconds between reloads triggered by unknown ki
 
 class KeyUnavailable(Exception):
     """No usable signing or verification key: the gateway must fail closed."""
-
-
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def public_jwk(public_key: ec.EllipticCurvePublicKey) -> dict[str, str]:
