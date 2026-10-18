@@ -52,6 +52,34 @@ class Settings(BaseSettings):
     mfa_challenge_ttl: int = Field(default=300, ge=30, le=900)
     mfa_max_attempts: int = Field(default=5, ge=1, le=10)
 
+    # ---- DPoP (RFC 9449) ------------------------------------------------------------
+    # A proof older than this is refused; its jti is remembered for the same window.
+    dpop_max_age: int = Field(default=60, ge=10, le=300)
+
+    # ---- Edge trust -------------------------------------------------------------------
+    # X-Forwarded-For is believed only from these peers AND only with the shared
+    # edge secret that Nginx adds. Anything else uses the TCP peer address.
+    trusted_proxies: list[str] = ["127.0.0.1/32", "::1/128"]
+    edge_secret: SecretStr
+
+    # ---- Rate limits (token buckets: burst capacity, refill per second) ------------------
+    rate_ip_capacity: int = Field(default=60, ge=1)
+    rate_ip_refill: float = Field(default=20.0, gt=0)
+    rate_auth_capacity: int = Field(default=10, ge=1)
+    rate_auth_refill: float = Field(default=0.2, gt=0)  # 12 per minute sustained
+    rate_user_capacity: int = Field(default=60, ge=1)
+    rate_user_refill: float = Field(default=10.0, gt=0)
+
+    # ---- Login backoff (temporary, never permanent) --------------------------------------
+    login_backoff_threshold: int = Field(default=5, ge=1)  # per IP + username
+    login_backoff_user_threshold: int = Field(default=20, ge=1)  # per username, all IPs
+    login_backoff_max: int = Field(default=900, ge=1)
+    login_failure_window: int = Field(default=900, ge=60)
+
+    # ---- Automatic IP bans (honeypots) ------------------------------------------------------
+    ban_base_seconds: int = Field(default=120, ge=1)
+    ban_max_seconds: int = Field(default=24 * 3600, ge=1)
+
     @field_validator("public_base_url")
     @classmethod
     def _must_be_https_origin(cls, value: str) -> str:
