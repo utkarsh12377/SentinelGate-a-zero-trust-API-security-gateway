@@ -13,11 +13,13 @@ from fastapi import FastAPI
 
 from sentinelgate import __version__
 from sentinelgate.admin.routes import router as admin_router
+from sentinelgate.auth.backoff import LoginBackoff
 from sentinelgate.auth.mfa import MfaChallenges
 from sentinelgate.auth.passwords import PasswordService
 from sentinelgate.auth.routes import router as auth_router
 from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
+from sentinelgate.dpop.proof import DpopVerifier
 from sentinelgate.errors import install_error_handlers
 from sentinelgate.events.sink import EventSink
 from sentinelgate.health import router as health_router
@@ -25,6 +27,9 @@ from sentinelgate.redis_client import create_redis
 from sentinelgate.tokens.access import AccessTokenService
 from sentinelgate.tokens.keys import KeyRing
 from sentinelgate.tokens.routes import router as keys_router
+from sentinelgate.traffic.bans import BanList
+from sentinelgate.traffic.edge import EdgeMiddleware
+from sentinelgate.traffic.ratelimit import RateLimiter
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -42,6 +47,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.keyring = keyring
         app.state.tokens = AccessTokenService(settings, keyring, redis)
         app.state.mfa = MfaChallenges(redis, settings.mfa_challenge_ttl, settings.mfa_max_attempts)
+        app.state.dpop = DpopVerifier(settings, redis)
+        app.state.limiter = RateLimiter(redis, settings)
+        app.state.bans = BanList(redis, settings.ban_base_seconds, settings.ban_max_seconds)
+        app.state.backoff = LoginBackoff(redis, settings)
         app.state.events = events
         app.state.passwords = PasswordService(settings.max_concurrent_hashes)
         await app.state.passwords.warm_up()
@@ -62,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None if settings.env == "prod" else "/openapi.json",
     )
     install_error_handlers(app)
+    app.add_middleware(EdgeMiddleware)
     app.include_router(health_router)
     app.include_router(keys_router)
     app.include_router(auth_router)
