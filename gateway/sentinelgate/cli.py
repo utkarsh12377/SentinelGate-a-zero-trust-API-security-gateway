@@ -4,6 +4,7 @@
     python -m sentinelgate.cli reset-mfa --username admin
     python -m sentinelgate.cli ensure-signing-key
     python -m sentinelgate.cli rotate-keys
+    python -m sentinelgate.cli unban --ip 127.0.0.2
 
 Public registration can only create normal users. This CLI, which needs direct
 access to the database credentials, is the only way to create an admin. Every
@@ -16,6 +17,7 @@ import argparse
 import asyncio
 import contextlib
 import getpass
+import ipaddress
 import sys
 from collections.abc import Awaitable, Callable
 
@@ -30,8 +32,10 @@ from sentinelgate.auth.service import UsernameTaken, WeakPassword, register_user
 from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
 from sentinelgate.models import Role, User
+from sentinelgate.redis_client import create_redis
 from sentinelgate.tokens.keys import ensure_active_key, retire_expired_keys, rotate_signing_key
 from sentinelgate.tokens.refresh import revoke_user_sessions
+from sentinelgate.traffic.bans import BanList
 
 
 def _read_password(from_stdin: bool) -> str:
@@ -124,6 +128,18 @@ async def _rotate_keys() -> int:
     return await _with_db(action)
 
 
+async def _unban(ip: str) -> int:
+    settings = get_settings()
+    redis = create_redis(settings.redis_url.get_secret_value())
+    try:
+        bans = BanList(redis, settings.ban_base_seconds, settings.ban_max_seconds)
+        lifted = await bans.lift(ip)
+    finally:
+        await redis.aclose()
+    print(f"ban on {ip} lifted" if lifted else f"{ip} was not banned")
+    return 0
+
+
 def _username(raw: str) -> str | None:
     try:
         return normalize_username(raw)
@@ -155,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     reset.add_argument("--username", required=True)
     sub.add_parser("ensure-signing-key", help="create the first JWT signing key if missing")
     sub.add_parser("rotate-keys", help="rotate the JWT signing key (old key kept for overlap)")
+    unban = sub.add_parser("unban", help="lift an automatic IP ban and forget its strikes")
+    unban.add_argument("--ip", required=True)
 
     args = parser.parse_args(argv)
     if args.command == "create-admin":
@@ -169,6 +187,13 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_ensure_key())
     if args.command == "rotate-keys":
         return asyncio.run(_rotate_keys())
+    if args.command == "unban":
+        try:
+            ip = str(ipaddress.ip_address(args.ip))
+        except ValueError:
+            print(f"error: not an IP address: {args.ip}")
+            return 2
+        return asyncio.run(_unban(ip))
     return 1  # pragma: no cover - argparse enforces a known command
 
 

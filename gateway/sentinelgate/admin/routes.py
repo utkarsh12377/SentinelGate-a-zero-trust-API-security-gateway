@@ -1,7 +1,8 @@
-"""Admin endpoints for incident response: kill sessions and tokens."""
+"""Admin endpoints for incident response: kill sessions and tokens, manage IP bans."""
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Annotated
 
@@ -16,8 +17,36 @@ from sentinelgate.events import record
 from sentinelgate.models import User
 from sentinelgate.tokens.access import AccessTokenService
 from sentinelgate.tokens.refresh import revoke_user_sessions
+from sentinelgate.traffic.bans import BanList
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+class BanOut(BaseModel):
+    ip: str
+    seconds_left: int
+    reason: str
+
+
+@router.get("/bans")
+async def list_bans(request: Request, admin: AdminUser) -> list[BanOut]:
+    bans: BanList = request.app.state.bans
+    return [
+        BanOut(ip=b.ip, seconds_left=b.seconds_left, reason=b.reason) for b in await bans.active()
+    ]
+
+
+@router.delete("/bans/{ip}", status_code=status.HTTP_204_NO_CONTENT)
+async def lift_ban(ip: str, request: Request, admin: AdminUser) -> Response:
+    try:
+        ip = str(ipaddress.ip_address(ip))
+    except ValueError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail={"code": "not_found"}) from None
+    bans: BanList = request.app.state.bans
+    if not await bans.lift(ip):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail={"code": "not_found"})
+    record(request, "admin_lifted_ban", "info", "allowed", target_ip=ip)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 class RevokeTokenRequest(BaseModel):
