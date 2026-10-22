@@ -1,0 +1,6 @@
+# demo-backend runtime dependencies (pinned; audited in CI).
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+PyJWT==2.15.1
