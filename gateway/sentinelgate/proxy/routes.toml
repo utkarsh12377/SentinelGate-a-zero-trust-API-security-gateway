@@ -1,0 +1,42 @@
+# Route allowlist (positive security model).
+#
+# Only the method + path pairs listed here are forwarded to the backend. Anything
+# else under /api/ gets a 404 from the gateway and never reaches the backend.
+#
+#   auth = "public"  no login needed (the backend still gets a gateway assertion)
+#   auth = "user"    a valid DPoP-bound access token
+#   auth = "admin"   admin role + a session established with MFA
+#   body = "json"    request body must be application/json
+#
+# Path parameters like {id} match one segment of [A-Za-z0-9_-], 1-64 characters.
+
+[[route]]
+method = "GET"
+path = "/api/public/status"
+auth = "public"
+
+[[route]]
+method = "GET"
+path = "/api/notes"
+auth = "user"
+
+[[route]]
+method = "POST"
+path = "/api/notes"
+auth = "user"
+body = "json"
+
+[[route]]
+method = "GET"
+path = "/api/notes/{id}"
+auth = "user"
+
+[[route]]
+method = "DELETE"
+path = "/api/notes/{id}"
+auth = "user"
+
+[[route]]
+method = "GET"
+path = "/api/admin/stats"
+auth = "admin"
