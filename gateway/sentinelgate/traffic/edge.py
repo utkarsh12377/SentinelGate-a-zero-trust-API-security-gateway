@@ -67,6 +67,26 @@ async def _record_once(request: Request, type_: str, severity: str, **detail: An
         record(request, type_, severity, window_seconds=AGGREGATION_WINDOW, **detail)
 
 
+def framing_problem(scope: Scope) -> str | None:
+    """Request-smuggling guard: refuse any request whose body length is ambiguous.
+
+    If a front proxy and a back server disagree on where a request ends, an attacker
+    can hide a second request inside the first. Never accept both Content-Length and
+    Transfer-Encoding, conflicting Content-Lengths, or exotic transfer codings.
+    """
+    lengths = [v.strip() for k, v in scope["headers"] if k.lower() == b"content-length"]
+    codings = [v.strip().lower() for k, v in scope["headers"] if k.lower() == b"transfer-encoding"]
+    if lengths and codings:
+        return "content_length_and_transfer_encoding"
+    if len(set(lengths)) > 1:
+        return "conflicting_content_length"
+    if any(not v.isdigit() for v in lengths):
+        return "invalid_content_length"
+    if any(v != b"chunked" for v in codings):
+        return "unsupported_transfer_encoding"
+    return None
+
+
 class EdgeMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -85,6 +105,16 @@ class EdgeMiddleware:
         scope["state"].update(client_ip=client_ip, request_id=request_id)
         request = Request(scope)
         path: str = scope["path"]
+
+        framing = framing_problem(scope)
+        if framing:
+            # Nginx already rejects these; this is defence in depth for direct access.
+            record(request, "request_smuggling_attempt", "high", reason=framing)
+            await _respond(
+                send, 400, {"detail": {"code": "ambiguous_request_framing"}},
+                {"connection": "close", "x-request-id": request_id},
+            )  # fmt: skip
+            return
 
         if path not in EXEMPT_PATHS:
             try:
