@@ -27,6 +27,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from demo_backend.app import BackendSettings
+from demo_backend.app import create_app as create_backend
 from sentinelgate.config import Settings
 from sentinelgate.main import create_app
 from sentinelgate.models import Base
@@ -66,6 +68,7 @@ def _test_urls() -> tuple[str, str]:
 
 TEST_KEK = Fernet.generate_key().decode()
 TEST_EDGE_SECRET = "test-edge-secret-" + Fernet.generate_key().decode()[:16]
+TEST_ASSERTION_SECRET = "test-assertion-secret-" + Fernet.generate_key().decode()[:16]
 
 
 @pytest.fixture(scope="session")
@@ -79,6 +82,7 @@ def settings() -> Settings:
         public_base_url=PUBLIC_BASE_URL,
         key_encryption_key=TEST_KEK,
         edge_secret=TEST_EDGE_SECRET,
+        internal_assertion_secret=TEST_ASSERTION_SECRET,
     )
 
 
@@ -118,9 +122,14 @@ async def ensure_signing_key(app: FastAPI) -> None:
     await app.state.keyring.refresh(force=True)
 
 
+def backend_app() -> FastAPI:
+    return create_backend(BackendSettings(internal_assertion_secret=TEST_ASSERTION_SECRET))
+
+
 @pytest_asyncio.fixture(scope="session")
 async def app(settings: Settings, migrated_engine: AsyncEngine) -> AsyncIterator[FastAPI]:
-    application = create_app(settings)
+    # The demo backend runs in-process; the gateway reaches it through an ASGI transport.
+    application = create_app(settings, upstream_transport=httpx.ASGITransport(app=backend_app()))
     async with application.router.lifespan_context(application):
         await ensure_signing_key(application)
         yield application

@@ -1,5 +1,6 @@
 # Everything needed to develop and test SentinelGate locally.
 -r gateway/requirements.txt
+-r demo-backend/requirements.txt
 cryptography==51.0.1
 pytest==9.2.0
 pytest-asyncio==1.5.0

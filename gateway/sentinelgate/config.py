@@ -80,6 +80,13 @@ class Settings(BaseSettings):
     ban_base_seconds: int = Field(default=120, ge=1)
     ban_max_seconds: int = Field(default=24 * 3600, ge=1)
 
+    # ---- Reverse proxy ------------------------------------------------------------------------
+    # The ONLY place requests are forwarded to. Clients can never choose another host.
+    upstream_url: str = "http://127.0.0.1:8001"
+    internal_assertion_secret: SecretStr
+    proxy_timeout: float = Field(default=10.0, gt=0, le=60)
+    max_body_bytes: int = Field(default=1024 * 1024, ge=1024)
+
     @field_validator("public_base_url")
     @classmethod
     def _must_be_https_origin(cls, value: str) -> str:

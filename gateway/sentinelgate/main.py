@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 
 from sentinelgate import __version__
@@ -23,6 +24,9 @@ from sentinelgate.dpop.proof import DpopVerifier
 from sentinelgate.errors import install_error_handlers
 from sentinelgate.events.sink import EventSink
 from sentinelgate.health import router as health_router
+from sentinelgate.proxy.allowlist import Allowlist
+from sentinelgate.proxy.forwarder import Forwarder
+from sentinelgate.proxy.router import router as proxy_router
 from sentinelgate.redis_client import create_redis
 from sentinelgate.tokens.access import AccessTokenService
 from sentinelgate.tokens.keys import KeyRing
@@ -32,8 +36,12 @@ from sentinelgate.traffic.edge import EdgeMiddleware
 from sentinelgate.traffic.ratelimit import RateLimiter
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, upstream_transport: httpx.AsyncBaseTransport | None = None
+) -> FastAPI:
+    """Build the gateway. `upstream_transport` lets tests plug the backend in-process."""
     settings = settings or get_settings()
+    allowlist = Allowlist.load()  # a broken allowlist stops startup instead of failing open
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -52,6 +60,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.bans = BanList(redis, settings.ban_base_seconds, settings.ban_max_seconds)
         app.state.backoff = LoginBackoff(redis, settings)
         app.state.events = events
+        app.state.allowlist = allowlist
+        app.state.forwarder = Forwarder(
+            settings.upstream_url, settings.proxy_timeout, transport=upstream_transport
+        )
         app.state.passwords = PasswordService(settings.max_concurrent_hashes)
         await app.state.passwords.warm_up()
         await events.start()
@@ -59,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await events.stop()
+            await app.state.forwarder.aclose()
             await redis.aclose()
             await db.dispose()
 
@@ -76,4 +89,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(keys_router)
     app.include_router(auth_router)
     app.include_router(admin_router)
+    app.include_router(proxy_router)
     return app
