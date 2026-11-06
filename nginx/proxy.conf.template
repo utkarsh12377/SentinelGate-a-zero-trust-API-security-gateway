@@ -1,0 +1,23 @@
+# Shared settings for every location that forwards to the gateway.
+proxy_pass http://{{GATEWAY}};
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_set_header Host $host;
+
+# Overwrite (never append) forwarding headers, so a client cannot inject its own.
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Proto https;
+proxy_set_header X-Real-IP "";
+proxy_set_header Forwarded "";
+
+# Proves to the gateway that the request came through this proxy.
+proxy_set_header X-SentinelGate-Edge "{{EDGE_SECRET}}";
+# Identity is asserted by the gateway only, never by clients.
+proxy_set_header X-SentinelGate-Identity "";
+
+# Read the whole body before contacting the gateway: slow uploads never tie up the app.
+proxy_request_buffering on;
+proxy_connect_timeout 5s;
+proxy_send_timeout    10s;
+
+add_header Strict-Transport-Security "max-age={{HSTS_MAX_AGE}}" always;

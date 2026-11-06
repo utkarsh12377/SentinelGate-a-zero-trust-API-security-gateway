@@ -1,0 +1,110 @@
+# SentinelGate edge proxy (TLS termination and protocol hygiene).
+#
+# This is a template. `python scripts/local.py up` renders it (filling every
+# double-brace placeholder) into .local/run/nginx/conf/, which is gitignored because the
+# rendered files contain the edge secret.
+
+worker_processes  1;
+error_log  logs/error.log warn;
+pid        logs/nginx.pid;
+
+events {
+    worker_connections  1024;
+}
+
+http {
+    include       "{{MIME_TYPES}}";
+    default_type  application/octet-stream;
+    server_tokens off;
+    charset utf-8;
+
+    # ---- Slowloris / slow-body defence: drop clients that send too slowly ----------
+    client_header_timeout 10s;
+    client_body_timeout   10s;
+    send_timeout          10s;
+    keepalive_timeout     15s;
+    keepalive_requests    100;
+    reset_timedout_connection on;
+
+    # ---- Size limits ------------------------------------------------------------------
+    client_max_body_size        1m;
+    client_body_buffer_size     16k;
+    client_header_buffer_size   1k;
+    large_client_header_buffers 4 8k;
+
+    # ---- Strict header parsing (requests with both Content-Length and
+    #      Transfer-Encoding are always rejected by nginx >= 1.21.1) ------------------
+    ignore_invalid_headers on;
+    underscores_in_headers off;
+
+    # ---- Coarse per-IP limits (the gateway does the fine-grained ones) -----------------
+    limit_conn_zone $binary_remote_addr zone=perip_conn:10m;
+    limit_req_zone  $binary_remote_addr zone=perip_req:10m rate=30r/s;
+    limit_conn_status 429;
+    limit_req_status  429;
+
+    # ---- Access log: path only (no query strings), never auth headers or cookies -------
+    log_format sentinel escape=json
+        '{"time":"$time_iso8601","ip":"$remote_addr","method":"$request_method",'
+        '"path":"$uri","status":$status,"bytes":$body_bytes_sent,"duration":$request_time}';
+    access_log logs/access.log sentinel;
+
+    # ---- Plain HTTP only ever redirects to HTTPS --------------------------------------
+    server {
+        listen 127.0.0.1:{{HTTP_PORT}};
+        server_name {{SERVER_NAME}};
+        return 301 https://{{SERVER_NAME}}:{{HTTPS_PORT}}$request_uri;
+    }
+
+    server {
+        listen 127.0.0.1:{{HTTPS_PORT}} ssl;
+        http2 on;
+        server_name {{SERVER_NAME}};
+
+        # ---- TLS 1.2 and 1.3 only, forward-secret AEAD ciphers -------------------------
+        ssl_certificate     "{{TLS_CERT}}";
+        ssl_certificate_key "{{TLS_KEY}}";
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+        ssl_prefer_server_ciphers off;
+        ssl_session_cache shared:SSL:10m;
+        ssl_session_timeout 1d;
+        ssl_session_tickets off;
+
+        limit_conn perip_conn 20;
+        limit_req  zone=perip_req burst=60 nodelay;
+
+        # Only the methods the API uses; TRACE, CONNECT and friends never reach the app.
+        if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) {
+            return 405;
+        }
+
+        # Health probes are for the local supervisor, not for the network.
+        location = /healthz { return 404; }
+        location = /readyz  { return 404; }
+
+        # ---- Dashboard (static files built by `npm run build`) ----------------------------
+        location = / {
+            root "{{DASHBOARD_ROOT}}";
+            try_files /index.html =404;
+            include "{{CONF_DIR}}/dashboard_headers.conf";
+        }
+        location /assets/ {
+            root "{{DASHBOARD_ROOT}}";
+            include "{{CONF_DIR}}/dashboard_headers.conf";
+        }
+
+        # ---- Live security-event stream: no buffering, long-lived ----------------------
+        location = /admin/events/stream {
+            include "{{CONF_DIR}}/proxy.conf";
+            proxy_buffering off;
+            proxy_read_timeout 1h;
+        }
+
+        # ---- Everything else goes to the gateway (API, auth, admin, honeypots, 404s) ----
+        location / {
+            include "{{CONF_DIR}}/proxy.conf";
+            proxy_read_timeout 30s;
+        }
+    }
+}
