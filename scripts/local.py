@@ -13,6 +13,7 @@ Run from the repository root, after `python scripts/setup.py`:
     python scripts/local.py up           start everything; Ctrl+C stops the app processes
     python scripts/local.py stop         stop PostgreSQL and Redis
     python scripts/local.py status
+    python scripts/local.py render-nginx --out DIR --mime-types FILE   (CI / Linux)
     python scripts/local.py test [ARGS]  run pytest against the local services
     python scripts/local.py cli ARGS     run the gateway admin CLI
                                          e.g.  cli create-admin --username admin
@@ -49,6 +50,14 @@ ENV_FILE = ROOT / ".env"
 PG_PORT = 5433
 REDIS_PORT = 6380
 GATEWAY_PORT = 8000
+BACKEND_PORT = 8001
+HTTP_PORT = 8080
+HTTPS_PORT = 8443
+NGINX_TEMPLATES = ROOT / "nginx"
+DASHBOARD_DIST = ROOT / "dashboard" / "dist"
+# Local HSTS lifetime is kept short (1 day) so a dev certificate on "localhost" cannot
+# pin other local projects to HTTPS for a year. Production should use >= 31536000.
+LOCAL_HSTS_MAX_AGE = 86400
 
 IS_WINDOWS = os.name == "nt"
 DETACHED = 0x00000008 | 0x00000200 if IS_WINDOWS else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
@@ -446,10 +455,19 @@ def cmd_stop(_: argparse.Namespace) -> None:
     stop_postgres()
 
 
+SERVICES = (
+    ("PostgreSQL", PG_PORT),
+    ("Redis", REDIS_PORT),
+    ("gateway", GATEWAY_PORT),
+    ("demo-backend", BACKEND_PORT),
+    ("nginx (https)", HTTPS_PORT),
+)
+
+
 def cmd_status(_: argparse.Namespace) -> None:
-    for name, port in (("PostgreSQL", PG_PORT), ("Redis", REDIS_PORT), ("gateway", GATEWAY_PORT)):
+    for name, port in SERVICES:
         state = "up" if port_open(port) else "down"
-        print(f"{name:<12} 127.0.0.1:{port:<6} {state}")
+        print(f"{name:<14} 127.0.0.1:{port:<6} {state}")
 
 
 def cmd_migrate(_: argparse.Namespace) -> None:
@@ -493,25 +511,103 @@ def _pump(name: str, proc: subprocess.Popen[bytes]) -> None:
         sys.stdout.flush()
 
 
+# --------------------------------------------------------------------------- nginx
+
+NGINX_PREFIX = RUN / "nginx"
+_PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
+
+
+def render_nginx(out_dir: Path, *, edge_secret: str, mime_types: Path, hsts_max_age: int) -> Path:
+    """Fill the nginx/*.template files. The output holds the edge secret: keep it private."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,}", edge_secret):
+        fail("SG_EDGE_SECRET must be at least 16 URL-safe characters (re-run scripts/setup.py)")
+    values = {
+        "MIME_TYPES": mime_types.as_posix(),
+        "TLS_CERT": (ROOT / "secrets" / "tls" / "server.crt").as_posix(),
+        "TLS_KEY": (ROOT / "secrets" / "tls" / "server.key").as_posix(),
+        "DASHBOARD_ROOT": DASHBOARD_DIST.as_posix(),
+        "CONF_DIR": out_dir.as_posix(),
+        "GATEWAY": f"127.0.0.1:{GATEWAY_PORT}",
+        "EDGE_SECRET": edge_secret,
+        "HTTP_PORT": str(HTTP_PORT),
+        "HTTPS_PORT": str(HTTPS_PORT),
+        "SERVER_NAME": "localhost",
+        "HSTS_MAX_AGE": str(hsts_max_age),
+    }
+
+    def substitute(match: re.Match[str]) -> str:
+        if match.group(1) not in values:
+            fail(f"unknown placeholder {{{{{match.group(1)}}}}} in nginx templates")
+        return values[match.group(1)]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for template in sorted(NGINX_TEMPLATES.glob("*.template")):
+        rendered = _PLACEHOLDER.sub(substitute, template.read_text(encoding="utf-8"))
+        target = out_dir / template.name.removesuffix(".template")
+        target.write_text(rendered, encoding="utf-8", newline="\n")
+    return out_dir / "nginx.conf"
+
+
+def nginx_cmd(*extra: str) -> list[str]:
+    return [
+        str(exe("nginx", "nginx.exe")),
+        "-p", NGINX_PREFIX.as_posix() + "/",
+        "-c", "conf/nginx.conf",
+        *extra,
+    ]  # fmt: skip
+
+
+def prepare_nginx() -> None:
+    render_nginx(
+        NGINX_PREFIX / "conf",
+        edge_secret=load_env()["SG_EDGE_SECRET"],
+        mime_types=exe("nginx", "conf", "mime.types"),
+        hsts_max_age=LOCAL_HSTS_MAX_AGE,
+    )
+    for sub in ("logs", "temp"):
+        (NGINX_PREFIX / sub).mkdir(parents=True, exist_ok=True)
+    check = subprocess.run(nginx_cmd("-t"), capture_output=True, text=True, check=False)
+    if check.returncode != 0:
+        fail("nginx configuration test failed:\n" + check.stderr)
+
+
+def cmd_render_nginx(args: argparse.Namespace) -> None:
+    """Render the config somewhere else (used by CI on Linux with the system nginx)."""
+    out = Path(args.out).resolve()
+    conf = render_nginx(
+        out,
+        edge_secret=args.edge_secret or load_env()["SG_EDGE_SECRET"],
+        mime_types=Path(args.mime_types),
+        hsts_max_age=args.hsts_max_age,
+    )
+    print(conf)
+
+
+# --------------------------------------------------------------------------- up
+
+
 def cmd_up(args: argparse.Namespace) -> None:
-    if port_open(GATEWAY_PORT):
-        fail(f"port {GATEWAY_PORT} is busy. Run `python scripts/local.py stop` first.")
+    for name, port in SERVICES[2:]:
+        if port_open(port):
+            fail(f"{name} port {port} is busy. Run `python scripts/local.py stop` first.")
     cmd_migrate(args)
+    prepare_nginx()
+    if not (DASHBOARD_DIST / "index.html").exists():
+        print("note: dashboard not built yet (cd dashboard; npm ci; npm run build)")
     processes = {
         "gateway": python_cmd(
-            "-m",
-            "uvicorn",
-            "sentinelgate.main:create_app",
-            "--factory",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(GATEWAY_PORT),
+            "-m", "uvicorn", "sentinelgate.main:create_app", "--factory",
+            "--host", "127.0.0.1", "--port", str(GATEWAY_PORT),
             # The gateway resolves client IPs itself and only trusts Nginx.
-            "--no-proxy-headers",
-            "--no-server-header",
+            "--no-proxy-headers", "--no-server-header",
         ),
-    }
+        "demo-backend": python_cmd(
+            "-m", "uvicorn", "demo_backend.app:create_app", "--factory",
+            "--host", "127.0.0.1", "--port", str(BACKEND_PORT),
+            "--no-server-header", "--no-access-log",
+        ),
+        "nginx": nginx_cmd(),
+    }  # fmt: skip
     running: dict[str, subprocess.Popen[bytes]] = {}
     try:
         for name, command in processes.items():
@@ -526,7 +622,10 @@ def cmd_up(args: argparse.Namespace) -> None:
             running[name] = proc
             (RUN / f"{name}.app.pid").write_text(str(proc.pid))
             threading.Thread(target=_pump, args=(name, proc), daemon=True).start()
-        print("SentinelGate is starting. Press Ctrl+C to stop the app processes.")
+        print(
+            f"SentinelGate is starting on https://localhost:{HTTPS_PORT} "
+            "(Ctrl+C stops the app processes)"
+        )
         while all(p.poll() is None for p in running.values()):
             time.sleep(0.5)
         crashed = [n for n, p in running.items() if p.poll() is not None]
@@ -534,6 +633,8 @@ def cmd_up(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         print("\nstopping...")
     finally:
+        if "nginx" in running:  # graceful: lets the master stop its worker processes
+            subprocess.run(nginx_cmd("-s", "quit"), check=False, capture_output=True)
         for proc in running.values():
             if proc.poll() is None:
                 proc.terminate()
@@ -563,6 +664,12 @@ def main(argv: list[str] | None = None) -> None:
     }
     for name in handlers:
         sub.add_parser(name)
+    render = sub.add_parser("render-nginx", help="render the nginx config into a directory")
+    render.add_argument("--out", required=True)
+    render.add_argument("--mime-types", required=True)
+    render.add_argument("--edge-secret")
+    render.add_argument("--hsts-max-age", type=int, default=LOCAL_HSTS_MAX_AGE)
+    handlers["render-nginx"] = cmd_render_nginx
     passthrough = {"test": cmd_test, "cli": cmd_cli}
     for name in passthrough:
         sub.add_parser(name, help="remaining arguments are passed through unchanged")
