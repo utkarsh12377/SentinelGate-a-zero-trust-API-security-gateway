@@ -5,6 +5,7 @@
     python -m sentinelgate.cli ensure-signing-key
     python -m sentinelgate.cli rotate-keys
     python -m sentinelgate.cli unban --ip 127.0.0.2
+    python -m sentinelgate.cli verify-audit
 
 Public registration can only create normal users. This CLI, which needs direct
 access to the database credentials, is the only way to create an admin. Every
@@ -31,6 +32,7 @@ from sentinelgate.auth.schemas import normalize_username
 from sentinelgate.auth.service import UsernameTaken, WeakPassword, register_user
 from sentinelgate.config import Settings, get_settings
 from sentinelgate.db import Database
+from sentinelgate.events.chain import ANCHOR_KEY, verify_chain
 from sentinelgate.models import Role, User
 from sentinelgate.redis_client import create_redis
 from sentinelgate.tokens.keys import ensure_active_key, retire_expired_keys, rotate_signing_key
@@ -140,6 +142,29 @@ async def _unban(ip: str) -> int:
     return 0
 
 
+async def _verify_audit() -> int:
+    settings = get_settings()
+    redis = create_redis(settings.redis_url.get_secret_value())
+    try:
+        raw = await redis.get(ANCHOR_KEY)
+    finally:
+        await redis.aclose()
+    anchor = None
+    if raw:
+        anchor_id, _, anchor_hash = raw.decode().partition(":")
+        anchor = (int(anchor_id), anchor_hash)
+
+    async def action(session: AsyncSession, _: Settings) -> int:
+        report = await verify_chain(session, anchor)
+        if report.ok:
+            print(f"audit chain OK: {report.checked} event(s) verified")
+            return 0
+        print(f"AUDIT CHAIN BROKEN at event {report.broken_at_id}: {report.reason}")
+        return 1
+
+    return await _with_db(action)
+
+
 def _username(raw: str) -> str | None:
     try:
         return normalize_username(raw)
@@ -173,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("rotate-keys", help="rotate the JWT signing key (old key kept for overlap)")
     unban = sub.add_parser("unban", help="lift an automatic IP ban and forget its strikes")
     unban.add_argument("--ip", required=True)
+    sub.add_parser("verify-audit", help="check the security-event hash chain for tampering")
 
     args = parser.parse_args(argv)
     if args.command == "create-admin":
@@ -194,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: not an IP address: {args.ip}")
             return 2
         return asyncio.run(_unban(ip))
+    if args.command == "verify-audit":
+        return asyncio.run(_verify_audit())
     return 1  # pragma: no cover - argparse enforces a known command
 
 

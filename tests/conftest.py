@@ -140,6 +140,7 @@ _PRESERVED_TABLES = {"signing_keys"}
 
 
 async def reset_state(app: FastAPI) -> None:
+    await app.state.events.flush()  # let the background writer finish the previous test
     tables = ", ".join(
         t.name for t in reversed(Base.metadata.sorted_tables) if t.name not in _PRESERVED_TABLES
     )
