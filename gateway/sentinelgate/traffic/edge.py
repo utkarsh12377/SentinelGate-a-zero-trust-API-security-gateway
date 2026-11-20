@@ -67,6 +67,15 @@ async def _record_once(request: Request, type_: str, severity: str, **detail: An
         record(request, type_, severity, window_seconds=AGGREGATION_WINDOW, **detail)
 
 
+async def _count(scope: Scope) -> None:
+    """Feed the dashboard's allowed-vs-blocked chart. Never fails a request."""
+    state = scope.get("state", {})
+    try:
+        await scope["app"].state.stats.count(blocked=bool(state.get("security_blocked")))
+    except RedisError:
+        log.warning("could not update traffic counters")
+
+
 def framing_problem(scope: Scope) -> str | None:
     """Request-smuggling guard: refuse any request whose body length is ambiguous.
 
@@ -95,6 +104,13 @@ class EdgeMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        try:
+            await self._handle(scope, receive, send)
+        finally:
+            if scope["path"] not in EXEMPT_PATHS:
+                await _count(scope)
+
+    async def _handle(self, scope: Scope, receive: Receive, send: Send) -> None:
         state = scope["app"].state
         settings = state.settings
         client_ip = resolve_client_ip(
