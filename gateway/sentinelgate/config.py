@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     proxy_timeout: float = Field(default=10.0, gt=0, le=60)
     max_body_bytes: int = Field(default=1024 * 1024, ge=1024)
 
+    # ---- CORS ----------------------------------------------------------------------------
+    # The dashboard is same-origin (public_base_url). Add origins here only deliberately.
+    cors_extra_origins: list[str] = []
+
     @field_validator("public_base_url")
     @classmethod
     def _must_be_https_origin(cls, value: str) -> str:

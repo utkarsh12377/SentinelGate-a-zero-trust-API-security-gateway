@@ -11,8 +11,10 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from sentinelgate import __version__
+from sentinelgate.admin.events import router as admin_events_router
 from sentinelgate.admin.routes import router as admin_router
 from sentinelgate.auth.backoff import LoginBackoff
 from sentinelgate.auth.mfa import MfaChallenges
@@ -23,7 +25,9 @@ from sentinelgate.db import Database
 from sentinelgate.dpop.proof import DpopVerifier
 from sentinelgate.errors import install_error_handlers
 from sentinelgate.events.sink import EventSink
+from sentinelgate.events.stats import TrafficStats
 from sentinelgate.health import router as health_router
+from sentinelgate.logging_setup import configure_logging
 from sentinelgate.proxy.allowlist import Allowlist
 from sentinelgate.proxy.forwarder import Forwarder
 from sentinelgate.proxy.router import router as proxy_router
@@ -41,6 +45,7 @@ def create_app(
 ) -> FastAPI:
     """Build the gateway. `upstream_transport` lets tests plug the backend in-process."""
     settings = settings or get_settings()
+    configure_logging()
     allowlist = Allowlist.load()  # a broken allowlist stops startup instead of failing open
 
     @asynccontextmanager
@@ -48,7 +53,7 @@ def create_app(
         db = Database(settings.database_url.get_secret_value())
         redis = create_redis(settings.redis_url.get_secret_value())
         keyring = KeyRing(db.sessionmaker, settings.fernet(), settings.key_refresh_interval)
-        events = EventSink()
+        events = EventSink(db.sessionmaker, redis)
         app.state.settings = settings
         app.state.db = db
         app.state.redis = redis
@@ -60,6 +65,7 @@ def create_app(
         app.state.bans = BanList(redis, settings.ban_base_seconds, settings.ban_max_seconds)
         app.state.backoff = LoginBackoff(redis, settings)
         app.state.events = events
+        app.state.stats = TrafficStats(redis)
         app.state.allowlist = allowlist
         app.state.forwarder = Forwarder(
             settings.upstream_url, settings.proxy_timeout, transport=upstream_transport
@@ -84,10 +90,21 @@ def create_app(
         openapi_url=None if settings.env == "prod" else "/openapi.json",
     )
     install_error_handlers(app)
+    # Strict CORS: only the dashboard's own origin (plus any explicitly configured ones).
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.public_base_url, *settings.cors_extra_origins],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["authorization", "dpop", "content-type"],
+        max_age=600,
+    )
+    # Added last, so it runs first: bans and rate limits apply even to CORS preflights.
     app.add_middleware(EdgeMiddleware)
     app.include_router(health_router)
     app.include_router(keys_router)
     app.include_router(auth_router)
     app.include_router(admin_router)
+    app.include_router(admin_events_router)
     app.include_router(proxy_router)
     return app
