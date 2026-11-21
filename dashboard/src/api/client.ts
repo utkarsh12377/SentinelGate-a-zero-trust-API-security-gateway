@@ -164,9 +164,11 @@ export const api = {
 export async function streamEvents(
   onEvent: (event: SecurityEvent) => void,
   signal: AbortSignal,
+  onOpen: () => void,
 ): Promise<void> {
   const response = await authorised("GET", "/admin/events/stream", { signal });
   if (!response.ok || !response.body) throw await errorFrom(response);
+  onOpen();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   for (;;) {

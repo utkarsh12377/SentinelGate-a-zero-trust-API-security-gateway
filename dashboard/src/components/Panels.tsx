@@ -16,7 +16,7 @@ function usePolling<T>(load: () => Promise<T>, everyMs: number): [T | null, () =
 }
 
 export function AuditStatus() {
-  const [report, refresh] = usePolling<AuditReport>(api.verifyAudit, 30_000);
+  const [report, refresh] = usePolling<AuditReport>(api.verifyAudit, 10_000);
   return (
     <section className="card">
       <h2>Audit log integrity</h2>
@@ -59,7 +59,7 @@ export function BanList() {
           {bans.map((b) => (
             <li key={b.ip}>
               <span className="mono">{b.ip}</span>
-              <span className="muted small">
+              <span className="meta">
                 {b.reason} · {Math.ceil(b.seconds_left / 60)} min left
               </span>
               <button className="secondary small" onClick={() => lift(b.ip)}>
@@ -88,7 +88,7 @@ export function Sessions() {
             <span>
               {s.current ? "This browser" : (s.user_agent ?? "Unknown client").slice(0, 40)}
             </span>
-            <span className="muted small">
+            <span className="meta">
               {s.ip ?? "?"} · last used {new Date(s.last_used_at).toLocaleString()}
             </span>
             {!s.current && (

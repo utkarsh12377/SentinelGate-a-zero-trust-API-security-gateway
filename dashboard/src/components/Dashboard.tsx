@@ -67,22 +67,27 @@ export function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => vo
       while (!controller.signal.aborted) {
         try {
           setLive("connecting");
-          await streamEvents((event) => {
-            setLive("live");
-            delay = 1000;
-            if (!matches(event, filtersRef.current)) return;
-            setEvents((current) => [event, ...current].slice(0, 500));
-            setFresh((current) => new Set(current).add(event.id));
-            window.setTimeout(
-              () =>
-                setFresh((current) => {
-                  const next = new Set(current);
-                  next.delete(event.id);
-                  return next;
-                }),
-              4000,
-            );
-          }, controller.signal);
+          await streamEvents(
+            (event) => {
+              if (!matches(event, filtersRef.current)) return;
+              setEvents((current) => [event, ...current].slice(0, 500));
+              setFresh((current) => new Set(current).add(event.id));
+              window.setTimeout(
+                () =>
+                  setFresh((current) => {
+                    const next = new Set(current);
+                    next.delete(event.id);
+                    return next;
+                  }),
+                4000,
+              );
+            },
+            controller.signal,
+            () => {
+              setLive("live");
+              delay = 1000;
+            },
+          );
         } catch {
           /* fall through to the reconnect delay */
         }

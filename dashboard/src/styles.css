@@ -354,11 +354,13 @@ th {
 }
 .rows li {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 8px;
 }
-.rows li > .small {
+.rows li > .meta {
   grid-column: 1;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 .rows li > button {
   grid-column: 2;
