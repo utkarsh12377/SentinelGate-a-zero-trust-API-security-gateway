@@ -74,6 +74,8 @@ async def require_proof(request: Request, *, access_token: str | None) -> DpopPr
             record(request, exc.attack, exc.severity, reason=exc.reason)
         elif access_token is not None:  # a token presented without its proof
             record(request, "dpop_missing", "medium", reason=exc.reason)
+        else:  # e.g. a scripted login attempt from a tool that does not speak DPoP
+            record(request, "dpop_missing", "low", reason=exc.reason)
         raise unauthorized(exc.reason, dpop_error=True) from None
 
 
