@@ -173,3 +173,44 @@ def test_signing_key_commands(
     assert scalar(cli_env, active) == 1
     old_private = select(SigningKey.private_key_encrypted).where(SigningKey.kid == before)
     assert scalar(cli_env, old_private) is None  # private half destroyed on rotation
+
+
+async def test_mint_expired_token_produces_only_expired_tokens(
+    app: FastAPI, client: object, settings: Settings, tmp_path: Path
+) -> None:
+    from sentinelgate.tokens.access import TokenRejected
+    from tests.helpers import create_user
+
+    await create_user(app, "victim")
+    env = {**os.environ, **cli_environment(settings), "PYTHONPATH": str(ROOT / "gateway")}
+    with anyio.fail_after(60):
+        command = [sys.executable, "-m", "sentinelgate.cli", "mint-expired-token"]
+        result = await anyio.run_process(
+            [*command, "--username", "victim"], env=env, cwd=tmp_path, check=False
+        )
+    assert result.returncode == 0, result.stderr.decode()
+    token = result.stdout.decode().strip().splitlines()[-1]
+    with pytest.raises(TokenRejected) as exc:
+        await app.state.tokens.verify(token)
+    assert exc.value.reason == "expired"
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_mint_expired_token_is_refused_in_production(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SG_ENV", "prod")
+    get_settings.cache_clear()
+    assert run(monkeypatch, "mint-expired-token", "--username", "anyone") == 2
+    assert "disabled in production" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_unban_and_verify_audit_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(monkeypatch, "unban", "--ip", "not-an-ip") == 2
+    assert run(monkeypatch, "unban", "--ip", "192.0.2.55") == 0
+    assert "was not banned" in capsys.readouterr().out
+    assert run(monkeypatch, "verify-audit") in (0, 1)
+    assert "audit chain" in capsys.readouterr().out.lower()
