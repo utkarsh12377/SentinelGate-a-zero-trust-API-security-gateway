@@ -180,7 +180,9 @@ def _token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def generate_env(force: bool) -> None:
+def generate_env(
+    force: bool, pg_port: int = LOCAL_PG_PORT, redis_port: int = LOCAL_REDIS_PORT
+) -> None:
     existing = {} if force else _read_env(ENV_FILE)
 
     def keep(key: str, default: str) -> str:
@@ -198,8 +200,8 @@ def generate_env(force: bool) -> None:
         "SG_INTERNAL_ASSERTION_SECRET": keep("SG_INTERNAL_ASSERTION_SECRET", _token()),
     }
     # Derived URLs for native Windows mode (scripts/local.py) and local test runs.
-    pg = f"{v['POSTGRES_USER']}:{v['POSTGRES_PASSWORD']}@127.0.0.1:{LOCAL_PG_PORT}"
-    redis = f"redis://:{v['REDIS_PASSWORD']}@127.0.0.1:{LOCAL_REDIS_PORT}"
+    pg = f"{v['POSTGRES_USER']}:{v['POSTGRES_PASSWORD']}@127.0.0.1:{pg_port}"
+    redis = f"redis://:{v['REDIS_PASSWORD']}@127.0.0.1:{redis_port}"
     v["SG_DATABASE_URL"] = f"postgresql+asyncpg://{pg}/{v['POSTGRES_DB']}"
     v["SG_REDIS_URL"] = f"{redis}/0"
     v["SG_TEST_DATABASE_URL"] = f"postgresql+asyncpg://{pg}/{v['POSTGRES_DB']}_test"
@@ -222,10 +224,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--rotate-tls", action="store_true", help="issue a new CA and server cert")
     parser.add_argument("--force-env", action="store_true", help="regenerate every secret in .env")
+    parser.add_argument(
+        "--pg-port", type=int, default=LOCAL_PG_PORT, help="PostgreSQL port in URLs"
+    )
+    parser.add_argument(
+        "--redis-port", type=int, default=LOCAL_REDIS_PORT, help="Redis port in URLs"
+    )
     args = parser.parse_args(argv)
 
     generate_tls(args.rotate_tls)
-    generate_env(args.force_env)
+    generate_env(args.force_env, args.pg_port, args.redis_port)
 
     ca = TLS_DIR / "ca.crt"
     print("\nOptional: trust the local CA so browsers accept https://localhost:8443")
