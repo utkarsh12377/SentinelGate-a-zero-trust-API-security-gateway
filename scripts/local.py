@@ -11,6 +11,8 @@ Run from the repository root, after `python scripts/setup.py`:
     python scripts/local.py start        start PostgreSQL and Redis in the background
     python scripts/local.py migrate      apply database migrations
     python scripts/local.py up           start everything; Ctrl+C stops the app processes
+    python scripts/local.py up --insecure-demo   ...plus the vulnerable comparison target
+    python scripts/local.py simulate [ARGS]      run the attack simulator (see --help)
     python scripts/local.py stop         stop PostgreSQL and Redis
     python scripts/local.py status
     python scripts/local.py render-nginx --out DIR --mime-types FILE   (CI / Linux)
@@ -53,6 +55,7 @@ GATEWAY_PORT = 8000
 BACKEND_PORT = 8001
 HTTP_PORT = 8080
 HTTPS_PORT = 8443
+INSECURE_DEMO_PORT = 8081
 NGINX_TEMPLATES = ROOT / "nginx"
 DASHBOARD_DIST = ROOT / "dashboard" / "dist"
 # Local HSTS lifetime is kept short (1 day) so a dev certificate on "localhost" cannot
@@ -495,6 +498,13 @@ def cmd_cli(args: argparse.Namespace) -> None:
     sys.exit(result.returncode)
 
 
+def cmd_simulate(args: argparse.Namespace) -> None:
+    result = subprocess.run(
+        python_cmd("-m", "simulator", *args.rest), env=child_env(), cwd=ROOT, check=False
+    )
+    sys.exit(result.returncode)
+
+
 def cmd_test(args: argparse.Namespace) -> None:
     cmd_start(args)
     result = subprocess.run(
@@ -608,6 +618,13 @@ def cmd_up(args: argparse.Namespace) -> None:
         ),
         "nginx": nginx_cmd(),
     }  # fmt: skip
+    if getattr(args, "insecure_demo", False):
+        # Deliberately vulnerable comparison target: loopback only, never by default.
+        processes["insecure-demo"] = python_cmd(
+            "-m", "uvicorn", "insecure_target.app:create_app", "--factory",
+            "--host", "127.0.0.1", "--port", str(INSECURE_DEMO_PORT), "--no-access-log",
+        )  # fmt: skip
+        print(f"WARNING: insecure demo target enabled on http://127.0.0.1:{INSECURE_DEMO_PORT}")
     running: dict[str, subprocess.Popen[bytes]] = {}
     try:
         for name, command in processes.items():
@@ -662,15 +679,19 @@ def main(argv: list[str] | None = None) -> None:
         "migrate": cmd_migrate,
         "up": cmd_up,
     }
-    for name in handlers:
-        sub.add_parser(name)
+    parsers = {name: sub.add_parser(name) for name in handlers}
+    parsers["up"].add_argument(
+        "--insecure-demo",
+        action="store_true",
+        help="also start the deliberately vulnerable demo on 127.0.0.1:8081",
+    )
     render = sub.add_parser("render-nginx", help="render the nginx config into a directory")
     render.add_argument("--out", required=True)
     render.add_argument("--mime-types", required=True)
     render.add_argument("--edge-secret")
     render.add_argument("--hsts-max-age", type=int, default=LOCAL_HSTS_MAX_AGE)
     handlers["render-nginx"] = cmd_render_nginx
-    passthrough = {"test": cmd_test, "cli": cmd_cli}
+    passthrough = {"test": cmd_test, "cli": cmd_cli, "simulate": cmd_simulate}
     for name in passthrough:
         sub.add_parser(name, help="remaining arguments are passed through unchanged")
     # Pass-through commands forward every remaining argument (e.g. pytest's -q, -k ...).
