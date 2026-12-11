@@ -1,0 +1,17 @@
+# Secret scanning configuration (used by the CI secret-scan job).
+# Starts from gitleaks' built-in rules and only excludes files whose "secrets" are
+# deliberately fake or public. Real secrets live in .env and secrets/, which are
+# gitignored and generated locally by scripts/setup.py.
+
+title = "SentinelGate gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Throwaway test values, documented placeholders and a public breached-password list"
+paths = [
+  '''^tests/''',
+  '''^\.env\.example$''',
+  '''^gateway/sentinelgate/auth/data/common-passwords\.txt$''',
+]
