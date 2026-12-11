@@ -1,0 +1,197 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail: a failing command inside a pipe fails the step
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install ruff==0.17.7
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    name: Tests (PostgreSQL + Redis on the runner)
+    runs-on: ubuntu-24.04
+    env:
+      SG_TEST_DATABASE_URL: postgresql+asyncpg://sentinelgate:ci-only-password@127.0.0.1:5432/sentinelgate_test
+      SG_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Start PostgreSQL (preinstalled on the runner)
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE ROLE sentinelgate LOGIN PASSWORD 'ci-only-password'"
+          sudo -u postgres createdb -O sentinelgate sentinelgate_test
+      - name: Install and start Redis
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q redis-server
+          sudo systemctl start redis-server
+      - run: pip install -r requirements-dev.txt
+      - name: Run tests with coverage (gateway must stay >= 80%)
+        run: pytest --cov --cov-report=term --cov-report=xml --cov-fail-under=80
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+
+  dashboard:
+    name: Dashboard build + npm audit
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  dependency-audit:
+    name: Python dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install pip-audit==2.10.1
+      - run: >
+          pip-audit
+          -r gateway/requirements.txt
+          -r demo-backend/requirements.txt
+          -r attack-simulator/requirements.txt
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  sbom:
+    name: Software bill of materials
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pip install cyclonedx-bom==9.0.2
+      - name: Python SBOMs (CycloneDX)
+        run: |
+          mkdir -p sbom
+          cyclonedx-py requirements gateway/requirements.txt -o sbom/gateway.cdx.json
+          cyclonedx-py requirements demo-backend/requirements.txt -o sbom/demo-backend.cdx.json
+      - name: Dashboard SBOM (CycloneDX)
+        working-directory: dashboard
+        run: |
+          npm ci --ignore-scripts
+          npm sbom --sbom-format cyclonedx > ../sbom/dashboard.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom/
+
+  e2e:
+    name: End-to-end attack simulation (native stack, no containers)
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install nginx (nginx.org stable; Ubuntu's 1.24 predates `http2 on`) and Redis
+        run: |
+          curl -fsSL https://nginx.org/keys/nginx_signing.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/nginx-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/ubuntu $(lsb_release -cs) nginx" \
+            | sudo tee /etc/apt/sources.list.d/nginx.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q nginx redis-server
+          sudo systemctl stop nginx || true
+          nginx -v
+      - run: pip install -r requirements-dev.txt
+      - name: Generate secrets and prepare PostgreSQL/Redis
+        run: |
+          python scripts/setup.py --pg-port 5432 --redis-port 6379
+          set -a; . ./.env; set +a
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE ROLE sentinelgate LOGIN PASSWORD '${POSTGRES_PASSWORD}'"
+          sudo -u postgres createdb -O sentinelgate sentinelgate
+          redis-cli CONFIG SET requirepass "${REDIS_PASSWORD}"
+      - name: Migrate and start gateway, backend, insecure demo and nginx
+        run: |
+          set -a; . ./.env; set +a
+          export PYTHONPATH=gateway:demo-backend:attack-simulator
+          alembic -c gateway/alembic.ini upgrade head
+          python -m sentinelgate.cli ensure-signing-key
+          python scripts/local.py render-nginx --out "$RUNNER_TEMP/nginx/conf" --mime-types /etc/nginx/mime.types
+          mkdir -p "$RUNNER_TEMP/nginx/logs" "$RUNNER_TEMP/nginx/temp"
+          nohup python -m uvicorn sentinelgate.main:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers > gateway.log 2>&1 &
+          nohup python -m uvicorn demo_backend.app:create_app --factory --host 127.0.0.1 --port 8001 > backend.log 2>&1 &
+          nohup python -m uvicorn insecure_target.app:create_app --factory --host 127.0.0.1 --port 8081 > insecure.log 2>&1 &
+          sudo nginx -t -p "$RUNNER_TEMP/nginx/" -c conf/nginx.conf
+          sudo nginx -p "$RUNNER_TEMP/nginx/" -c conf/nginx.conf
+          for i in $(seq 1 30); do
+            curl -sf --cacert secrets/tls/ca.crt https://localhost:8443/api/public/status && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8081/api/public/status
+      - name: Run the attack simulator (both targets)
+        run: |
+          export PYTHONPATH=gateway:demo-backend:attack-simulator COLUMNS=200
+          python -m simulator --target both | tee simulator-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-results
+          path: |
+            simulator-results.txt
+            gateway.log
+            backend.log
+            insecure.log
