@@ -24,8 +24,8 @@ jobs:
     name: Lint
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install ruff==0.17.7
@@ -39,8 +39,8 @@ jobs:
       SG_TEST_DATABASE_URL: postgresql+asyncpg://sentinelgate:ci-only-password@127.0.0.1:5432/sentinelgate_test
       SG_TEST_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -57,8 +57,12 @@ jobs:
           sudo systemctl start redis-server
       - run: pip install -r requirements-dev.txt
       - name: Run tests with coverage (gateway must stay >= 80%)
-        run: pytest --cov --cov-report=term --cov-report=xml --cov-fail-under=80
-      - uses: actions/upload-artifact@v4
+        run: pytest -rfE --cov --cov-report=term --cov-report=xml --cov-fail-under=80 2>&1 | tee pytest-output.txt
+      - name: Report failing tests as annotations
+        if: failure()
+        run: |
+          grep -E "^(FAILED|ERROR) |Exit: |Required test coverage" pytest-output.txt | head -25             | while IFS= read -r line; do echo "::error title=pytest::${line//%/%25}"; done
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage.xml
@@ -70,8 +74,8 @@ jobs:
       run:
         working-directory: dashboard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -84,8 +88,8 @@ jobs:
     name: Python dependency audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install pip-audit==2.10.1
@@ -99,7 +103,7 @@ jobs:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: gitleaks/gitleaks-action@v2
@@ -111,11 +115,11 @@ jobs:
     name: Software bill of materials
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: pip install cyclonedx-bom==9.0.2
@@ -129,7 +133,7 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm sbom --sbom-format cyclonedx > ../sbom/dashboard.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: sbom/
@@ -139,8 +143,8 @@ jobs:
     needs: test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -186,7 +190,7 @@ jobs:
         run: |
           export PYTHONPATH=gateway:demo-backend:attack-simulator COLUMNS=200
           python -m simulator --target both | tee simulator-results.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: e2e-results
